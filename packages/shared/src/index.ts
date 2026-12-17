@@ -36,3 +36,5 @@ export * from "./db/privilegedAudit.js";
 export * from "./restorationPolicy.js";
 export * from "./compressionPolicy.js";
 export * from "./compiledSchemaCache.js";
+export * from "./audit/auditDigest.js";
+export * from "./audit/auditChainVerification.js";

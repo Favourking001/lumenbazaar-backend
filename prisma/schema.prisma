@@ -448,20 +448,27 @@ model RateLimitEvent {
 }
 
 model AuditLog {
-  id            String   @id @default(cuid())
-  correlationId String? @db.VarChar(64)
-  actorType     String
-  actorId       String?
-  action        String
-  targetType    String
-  targetId      String?
-  metadata      Json
-  createdAt     DateTime @default(now())
+  id               String   @id @default(cuid())
+  correlationId    String?  @db.VarChar(64)
+  actorType        String
+  actorId          String?
+  action           String
+  targetType       String
+  targetId         String?
+  metadata         Json
+  sequenceNumber   BigInt   @unique @default(autoincrement())
+  digestVersion    Int      @default(1)
+  recordHash       String   @unique // SHA-256 of canonical record digest
+  chainHash        String   @unique // SHA-256 of (record + predecessor + sequence)
+  predecessorHash  String   // Link to previous chainHash (or "GENESIS")
+  createdAt        DateTime @default(now())
 
   @@index([actorType, actorId])
   @@index([targetType, targetId])
   @@index([action, createdAt])
   @@index([correlationId])
+  @@index([sequenceNumber])
+  @@index([createdAt, sequenceNumber]) // For chain verification queries
 }
 
 model OperatorConfig {
