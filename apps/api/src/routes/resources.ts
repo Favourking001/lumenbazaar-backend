@@ -6,6 +6,7 @@ import { z } from "zod";
 import { LumenError, type SellerApiKeyPrincipal } from "@lumenbazaar/shared";
 
 import { applyPrivateNoStore, sendConditionalGet } from "../http/conditional.js";
+import { getFullRequestUrl, setLinkHeader } from "../http/linkHeaders.js";
 import { parseBody, parseIfMatchHeader, parseParams, parseQuery } from "../http/validation.js";
 import {
   type ModerationActor,
@@ -27,9 +28,16 @@ export type ResourceRouteOptions = {
 };
 
 export function registerResourceRoutes(app: FastifyInstance, options: ResourceRouteOptions) {
-  app.get("/v1/resources", async (request, reply) =>
-    sendConditionalGet(request, reply, await options.resourceService.listResources(request.query))
-  );
+  app.get("/v1/resources", async (request, reply) => {
+    const result = await options.resourceService.listResources(request.query);
+    // Set RFC 5988 Link header for cursor-based pagination
+    setLinkHeader(reply, {
+      requestUrl: getFullRequestUrl(request),
+      nextCursor: result.nextCursor,
+      previousCursor: null // listResources doesn't track previousCursor yet
+    });
+    return sendConditionalGet(request, reply, result);
+  });
 
   app.post("/v1/resources", async (request) =>
     options.resourceService.createResource(

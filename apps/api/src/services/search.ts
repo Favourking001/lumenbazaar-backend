@@ -47,6 +47,7 @@ export type SearchResult = {
   freshness: FreshnessMetadata;
   partialResults: boolean;
   nextCursor: string | null;
+  previousCursor: string | null;
 };
 
 export type SearchDocumentStore = {
@@ -261,7 +262,8 @@ export class SearchService {
         partialResults: allResources.some(
           (resource) => documents.get(resource.id)?.stale !== false
         ),
-        nextCursor: null
+        nextCursor: null,
+        previousCursor: null
       };
       if (this.snapshots.size >= 100)
         throw new LumenError(
@@ -300,13 +302,20 @@ export class SearchService {
     result: SearchResult
   ): SearchResult {
     const end = offset + limit;
+    const previousCursor =
+      offset > 0
+        ? Buffer.from(JSON.stringify({ id, offset: Math.max(0, offset - limit) })).toString(
+            "base64url"
+          )
+        : null;
     return {
       ...result,
       resources: structuredClone(result.resources.slice(offset, end)),
       nextCursor:
         end < result.resources.length
           ? Buffer.from(JSON.stringify({ id, offset: end })).toString("base64url")
-          : null
+          : null,
+      previousCursor
     };
   }
 }
