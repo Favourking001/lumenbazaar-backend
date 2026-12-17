@@ -139,3 +139,38 @@ A failed rollback leaves the active signer unchanged and records the attempt in 
 
 Never paste signing material into application logs or diagnostic commands. Error responses expose
 only a stable signer-unavailable message and the `facilitator_signer` component identifier.
+
+## Signing Request Size Limits
+
+Every input that can reach the signer is size-limited before expensive decoding and always
+before any signing provider (in-process key or KMS) is invoked. The limits are defined in
+`packages/stellar-payments/src/signingRequestLimits.ts` and enforced at the payment request
+boundary (`parseVerifyPaymentRequest`, shared by verification and settlement) and again at the
+signer itself, so no caller can bypass them:
+
+| Input                                                     | Limit  |
+| --------------------------------------------------------- | ------ |
+| Whole facilitator signing request (serialized)            | 64 KiB |
+| Request nesting depth                                     | 32     |
+| Transaction envelope (decoded; base64 length gated first) | 32 KiB |
+| Operations per envelope                                   | 16     |
+| Authorization entries per envelope                        | 16     |
+| One authorization entry (decoded; base64 gated first)     | 8 KiB  |
+| Signatures already attached to an envelope                | 20     |
+| One metadata object (`extra` / `extensions`, serialized)  | 8 KiB  |
+| Entries per metadata object (recursive)                   | 32     |
+| Metadata nesting depth                                    | 8      |
+| Raw payload handed to a signing provider (e.g. KMS)       | 32 KiB |
+
+Raw byte limits are checked on the encoded form, so an oversize request is rejected without
+decoding it. Decoded collection limits (operations, authorization entries, signatures) are
+checked on the bounded envelope, including inside fee-bump envelopes, before verification or
+signing. The values are generous relative to a legitimate exact-scheme payment (one operation,
+one authorization entry of a few hundred bytes, an envelope well under 1 KiB) while keeping
+worst-case decoding and signing work small. Malformed or unsupported inputs fail closed.
+
+A rejection records only a bounded reason code (for example `envelope_too_large`,
+`too_many_authorization_entries`, `metadata_too_large`) and, when available, the request
+correlation id, under the `facilitator_signer` component. Payload data, observed sizes, and
+signer configuration are never included in the error, and a rejected request never reaches a
+signing provider.

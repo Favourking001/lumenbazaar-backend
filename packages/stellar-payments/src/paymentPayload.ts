@@ -9,6 +9,7 @@ import { type PaymentPayload, type PaymentRequirements } from "@x402/core/types"
 import {
   LumenError,
   assertPaymentMemoPolicy,
+  stellarPassphrases,
   type AppConfig,
   type NetworkId,
   isSupportedNetwork,
@@ -17,6 +18,12 @@ import {
 
 import { assertStellarPublicKey } from "./addresses.js";
 import { canonicalJson } from "./hash.js";
+import {
+  assertDecodedEnvelopeWithinLimits,
+  assertEnvelopeWithinLimits,
+  assertMetadataWithinLimits,
+  assertSigningRequestWithinLimits
+} from "./signingRequestLimits.js";
 
 export type ExactStellarPaymentRequirements = PaymentRequirements & {
   scheme: "exact";
@@ -55,6 +62,12 @@ export function parseVerifyPaymentRequest(
   input: unknown,
   config: AppConfig
 ): NormalizedVerifyPaymentRequest {
+  // Signer-boundary size limits run before schema decoding: total request
+  // size, raw envelope size, and metadata size/count are all rejected on
+  // their encoded form, so oversize requests never reach verification or
+  // a signing provider. See signingRequestLimits.ts.
+  assertSigningRequestWithinLimits(input);
+  assertRawSigningInputsWithinLimits(input);
   const request = parseRequestContainer(input);
   const paymentPayload = parsePaymentPayloadV2(request.paymentPayload);
   const paymentRequirements = parsePaymentRequirementsV2(request.paymentRequirements);
@@ -108,6 +121,10 @@ export function parseVerifyPaymentRequest(
     );
   }
   assertBase64Transaction(transaction);
+  // Decoded collection limits (operations, authorization entries,
+  // signatures) are enforced on the bounded envelope before the memo
+  // policy walk and before any verification or signing work.
+  assertDecodedEnvelopeWithinLimits(transaction, stellarPassphrases[paymentRequirements.network]);
   // Single shared enforcement point for the memo and muxed-account policy.
   // Both verification and settlement parse through here, so an unsupported
   // memo or destination is rejected before the adapter verifies or signs.
@@ -129,6 +146,31 @@ export function parseVerifyPaymentRequest(
       decimals: asset.decimals
     }
   };
+}
+
+/**
+ * Peek at the raw signing inputs (envelope, metadata) without decoding the
+ * request, and reject oversize values on their encoded form. Shapes that
+ * are absent or malformed are left to structural validation below; only
+ * size is enforced here.
+ */
+function assertRawSigningInputsWithinLimits(input: unknown): void {
+  const request = asRecord(input);
+  const paymentPayload = asRecord(request?.paymentPayload);
+  const paymentRequirements = asRecord(request?.paymentRequirements);
+  const payload = asRecord(paymentPayload?.payload);
+  const accepted = asRecord(paymentPayload?.accepted);
+
+  assertEnvelopeWithinLimits(payload?.transaction);
+  assertMetadataWithinLimits(paymentRequirements?.extra);
+  assertMetadataWithinLimits(accepted?.extra);
+  assertMetadataWithinLimits(paymentPayload?.extensions);
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
 }
 
 function parseRequestContainer(input: unknown) {
