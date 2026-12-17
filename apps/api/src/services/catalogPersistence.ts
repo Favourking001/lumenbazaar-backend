@@ -14,6 +14,7 @@ import {
   isSupportedNetwork,
   LumenError,
   normalizeLimit,
+  validatePrivilegedReason,
   type AppConfig,
   type CatalogEvent,
   type JsonObject,
@@ -22,6 +23,7 @@ import {
   type ResourceSchema,
   type ResourceVersion,
   type SearchDocument,
+  type PrivilegedReasonInput,
   type Seller,
   type SellerApiKey,
   type SellerApiKeyScope,
@@ -118,7 +120,13 @@ export class PrismaSellerStore implements SellerStore {
     });
   }
 
-  async setSellerStatus(sellerId: string, status: SellerStatus, reason?: string) {
+  async setSellerStatus(
+    sellerId: string,
+    status: SellerStatus,
+    reasonInput: PrivilegedReasonInput
+  ) {
+    const operation = status === "suspended" ? "seller.suspend" : "seller.reinstate";
+    const reason = validatePrivilegedReason(operation, reasonInput);
     // Suspension/reinstatement changes what discovery may return, so the
     // catalog version advances in the same transaction: a failed status
     // change cannot invalidate (or fail to invalidate) discovery entries.
@@ -128,9 +136,16 @@ export class PrismaSellerStore implements SellerStore {
           where: { id: sellerId },
           data:
             status === "suspended"
-              ? { status, suspendedAt: new Date(), suspensionReason: reason ?? null }
+              ? { status, suspendedAt: new Date(), suspensionReason: reason.reasonCode }
               : { status, suspendedAt: null, suspensionReason: null }
         })
+      );
+      await appendPrivilegedAudit(
+        tx,
+        operation,
+        sellerId,
+        { actorId: "internal", actorType: "system", reason },
+        "seller"
       );
       await advanceCatalogVersion(tx);
       return seller;
@@ -178,6 +193,7 @@ export class PrismaResourceStore implements ResourceStore {
     input: UpdateResourceInput,
     options: ResourceMutationOptions
   ) {
+    const reason = validatePrivilegedReason("resource.update", options.reason);
     return this.db.$transaction(async (tx) => {
       const current = await tx.resource.findUnique({ where: { id: resourceId } });
       if (current === null) {
@@ -223,9 +239,9 @@ export class PrismaResourceStore implements ResourceStore {
         data: { stale: true }
       });
       await appendPrivilegedAudit(tx, "resource.update", resourceId, {
-        actorId: "internal",
-        actorType: "system",
-        reason: "resource.update"
+        actorId: options.actor?.actorId ?? "internal",
+        actorType: options.actor?.actorType ?? "system",
+        reason
       });
       await advanceCatalogVersion(tx);
       return resource;
@@ -298,6 +314,7 @@ export class PrismaResourceStore implements ResourceStore {
     metadata: JsonObject,
     options: ResourceMutationOptions
   ) {
+    const reason = validatePrivilegedReason("resource.rollback", options.reason);
     return this.db.$transaction(async (tx) => {
       const current = await tx.resource.findUnique({ where: { id: resourceId } });
       if (current === null) {
@@ -343,9 +360,9 @@ export class PrismaResourceStore implements ResourceStore {
         data: { stale: true }
       });
       await appendPrivilegedAudit(tx, "resource.rollback", resourceId, {
-        actorId: "internal",
-        actorType: "system",
-        reason: "resource.rollback"
+        actorId: options.actor?.actorId ?? "internal",
+        actorType: options.actor?.actorType ?? "system",
+        reason
       });
       await advanceCatalogVersion(tx);
       return { resource, version };
@@ -369,6 +386,7 @@ export class PrismaResourceStore implements ResourceStore {
     deletedBy: string,
     options: ResourceMutationOptions
   ) {
+    const reason = validatePrivilegedReason("resource.soft_delete", options.reason);
     return this.db.$transaction(async (tx) => {
       const current = await tx.resource.findUnique({ where: { id: resourceId } });
       if (current === null) {
@@ -408,12 +426,18 @@ export class PrismaResourceStore implements ResourceStore {
       const resource = mapResource(
         await tx.resource.findUniqueOrThrow({ where: { id: resourceId } })
       );
+      await appendPrivilegedAudit(tx, "resource.soft_delete", resourceId, {
+        actorId: options.actor?.actorId ?? deletedBy,
+        actorType: options.actor?.actorType ?? "system",
+        reason
+      });
       await advanceCatalogVersion(tx);
       return resource;
     });
   }
 
   async restoreResource(resourceId: string, options: ResourceMutationOptions) {
+    const reason = validatePrivilegedReason("resource.restore", options.reason);
     return this.db.$transaction(async (tx) => {
       const current = await tx.resource.findUnique({ where: { id: resourceId } });
       if (current === null) {
@@ -471,6 +495,11 @@ export class PrismaResourceStore implements ResourceStore {
       const resource = mapResource(
         await tx.resource.findUniqueOrThrow({ where: { id: resourceId } })
       );
+      await appendPrivilegedAudit(tx, "resource.restore", resourceId, {
+        actorId: options.actor?.actorId ?? "internal",
+        actorType: options.actor?.actorType ?? "system",
+        reason
+      });
       await advanceCatalogVersion(tx);
       return resource;
     });

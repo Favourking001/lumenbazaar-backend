@@ -587,6 +587,7 @@ model PrivilegedMutationAudit {
   targetId String
   targetType String
   reason String
+  reasonNote String? @db.VarChar(500)
   correlationId String
   outcome String
   previousHash String

@@ -30,5 +30,6 @@ export * from "./ssrfProtection.js";
 export * from "./resourceUrl.js";
 export * from "./resourceFingerprint.js";
 export * from "./db/privilegedAudit.js";
+export * from "./privilegedReason.js";
 export * from "./restorationPolicy.js";
 export * from "./compressionPolicy.js";

@@ -1,4 +1,10 @@
-import { getReleaseCommit, serviceName } from "@lumenbazaar/shared";
+import {
+  MAX_REASON_NOTE_LENGTH,
+  PRIVILEGED_REASON_CODES,
+  getReleaseCommit,
+  serviceName,
+  type PrivilegedOperation
+} from "@lumenbazaar/shared";
 
 type HttpMethod = "get" | "post" | "patch" | "delete";
 type SchemaObject = Record<string, unknown>;
@@ -332,7 +338,11 @@ const seller: SchemaObject = {
         "Seller lifecycle status. A suspended seller cannot perform write or paid-resource operations; reads and recovery operations remain available."
     },
     suspendedAt: { type: ["string", "null"], format: "date-time" },
-    suspensionReason: { type: ["string", "null"] },
+    suspensionReason: {
+      type: ["string", "null"],
+      description:
+        "Stable reason code recorded when the seller was suspended (see the seller.suspend allowlist); null while active. The optional note is kept on the audit record only."
+    },
     createdAt: { type: "string", format: "date-time" },
     updatedAt: { type: "string", format: "date-time" }
   }
@@ -424,10 +434,44 @@ const ifMatchParameter: Record<string, unknown> = {
   schema: { type: "string", pattern: '^"?[1-9][0-9]*"?$' }
 };
 
+/**
+ * Privileged-mutation reason fields. Every privileged mutation requires a
+ * stable `reasonCode` from the operation allowlist and accepts an optional
+ * bounded `reasonNote`; both are persisted on the audit record (the note
+ * redacted) and never on the resource itself. A missing or invalid code is
+ * rejected with 400 VALIDATION_FAILED before any state change.
+ */
+function reasonCodeProperty(operation: PrivilegedOperation): SchemaObject {
+  return {
+    type: "string",
+    enum: [...PRIVILEGED_REASON_CODES[operation]],
+    description: `Stable reason code for ${operation}. Required. The catch-all code "other" also requires a reasonNote.`
+  };
+}
+
+const reasonNoteProperty: SchemaObject = {
+  type: ["string", "null"],
+  maxLength: MAX_REASON_NOTE_LENGTH,
+  description:
+    "Optional note explaining the action. Length-limited and redacted before it is persisted or exposed in audit records."
+};
+
+function reasonRequest(operation: PrivilegedOperation): SchemaObject {
+  return {
+    type: "object",
+    required: ["reasonCode"],
+    properties: {
+      reasonCode: reasonCodeProperty(operation),
+      reasonNote: reasonNoteProperty
+    }
+  };
+}
+
 const updateResourceRequest: SchemaObject = {
   type: "object",
   description:
-    "Partial resource fields to update, plus the optimistic-concurrency precondition. Every field except version is optional; version is the expected current resource version and is required unless If-Match is sent.",
+    "Partial resource fields to update, plus the optimistic-concurrency precondition and the privileged-mutation reason. reasonCode is required; version is the expected current resource version and is required unless If-Match is sent.",
+  required: ["reasonCode"],
   properties: {
     ...(resource.properties as Record<string, unknown>),
     version: {
@@ -435,19 +479,23 @@ const updateResourceRequest: SchemaObject = {
       minimum: 1,
       description:
         "Expected current resource version. Required unless the If-Match header is sent; the header wins when both are sent."
-    }
+    },
+    reasonCode: reasonCodeProperty("resource.update"),
+    reasonNote: reasonNoteProperty
   }
 };
 
 const rollbackResourceRequest: SchemaObject = {
   type: "object",
-  required: ["version"],
+  required: ["version", "reasonCode"],
   properties: {
     version: {
       type: "integer",
       minimum: 1,
       description: "Historical version number to roll back to."
-    }
+    },
+    reasonCode: reasonCodeProperty("resource.rollback"),
+    reasonNote: reasonNoteProperty
   }
 };
 
@@ -1122,7 +1170,7 @@ export const apiRouteContracts: RouteContract[] = [
     path: "/v1/resources/{id}",
     operationId: "updateResource",
     summary:
-      "Update mutable paid resource fields. Requires an optimistic-concurrency precondition: the version read, in the If-Match header or the version body field. A stale version returns 409 RESOURCE_VERSION_CONFLICT.",
+      "Update mutable paid resource fields. Requires an optimistic-concurrency precondition (the version read, in the If-Match header or the version body field; a stale version returns 409 RESOURCE_VERSION_CONFLICT) and a privileged-mutation reasonCode.",
     tags: ["resources"],
     parameters: [ifMatchParameter],
     versionConflict: true,
@@ -1134,10 +1182,12 @@ export const apiRouteContracts: RouteContract[] = [
     path: "/v1/resources/{id}",
     operationId: "deleteResource",
     summary:
-      "Deactivate a paid resource. Requires an optimistic-concurrency precondition: the version read, in the If-Match header. A stale version returns 409 RESOURCE_VERSION_CONFLICT.",
+      "Soft-delete a paid resource. Requires an optimistic-concurrency precondition (the version read, in the If-Match header; a stale version returns 409 RESOURCE_VERSION_CONFLICT) and a privileged-mutation reasonCode, in the JSON body or the x-reason-code header.",
     tags: ["resources"],
     parameters: [ifMatchParameter],
     versionConflict: true,
+    requestBody: reasonRequest("resource.soft_delete"),
+    requestBodyRequired: false,
     response: resource
   },
   {
@@ -1163,12 +1213,25 @@ export const apiRouteContracts: RouteContract[] = [
     path: "/v1/resources/{id}/rollback",
     operationId: "rollbackResource",
     summary:
-      "Roll back a resource to a historical version, creating a new immutable version. Requires an optimistic-concurrency precondition: the version read, in the If-Match header. A stale version returns 409 RESOURCE_VERSION_CONFLICT.",
+      "Roll back a resource to a historical version, creating a new immutable version. Requires an optimistic-concurrency precondition (the version read, in the If-Match header; a stale version returns 409 RESOURCE_VERSION_CONFLICT) and a privileged-mutation reasonCode.",
     tags: ["resources"],
     parameters: [ifMatchParameter],
     versionConflict: true,
     requestBody: rollbackResourceRequest,
     response: rollbackResourceResponse
+  },
+  {
+    method: "post",
+    path: "/v1/resources/{id}/restore",
+    operationId: "restoreResource",
+    summary:
+      "Restore a soft-deleted resource within its restoration window. Requires an optimistic-concurrency precondition (the version read, in the If-Match header; a stale version returns 409 RESOURCE_VERSION_CONFLICT) and a privileged-mutation reasonCode, in the JSON body or the x-reason-code header.",
+    tags: ["resources"],
+    parameters: [ifMatchParameter],
+    versionConflict: true,
+    requestBody: reasonRequest("resource.restore"),
+    requestBodyRequired: false,
+    response: resource
   },
   {
     method: "get",

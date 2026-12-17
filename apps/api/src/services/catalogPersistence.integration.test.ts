@@ -96,7 +96,8 @@ describePostgres("durable catalog persistence", () => {
 
     const updated = await restartedResources.updateResource(resource.id, {
       description: "Counts words, characters, and sentences in supplied text.",
-      version: 1
+      version: 1,
+      reasonCode: "content_correction"
     });
     await expect(
       client.resourceVersion.count({ where: { resourceId: resource.id } })
@@ -106,7 +107,8 @@ describePostgres("durable catalog persistence", () => {
     ).resolves.toMatchObject({ stale: true });
     await restartedSearch.indexResource(updated);
     await restartedResources.deleteResource(resource.id, undefined, {
-      expectedVersion: 2
+      expectedVersion: 2,
+      reason: { reasonCode: "seller_request" }
     });
 
     await expect(new DiscoveryService(restartedResources).browse({})).resolves.toMatchObject({
@@ -143,10 +145,12 @@ describePostgres("durable catalog persistence", () => {
     // Two writers race with the same expected version: exactly one may win.
     const attempts = await Promise.allSettled([
       resourceService.updateResource(resource.id, { name: "writer A" }, undefined, {
-        expectedVersion: 1
+        expectedVersion: 1,
+        reason: { reasonCode: "content_correction" }
       }),
       resourceService.updateResource(resource.id, { name: "writer B" }, undefined, {
-        expectedVersion: 1
+        expectedVersion: 1,
+        reason: { reasonCode: "content_correction" }
       })
     ]);
     const fulfilled = attempts.filter((attempt) => attempt.status === "fulfilled");
@@ -182,7 +186,7 @@ describePostgres("durable catalog persistence", () => {
       resource.id,
       { name: "writer C" },
       undefined,
-      { expectedVersion: 2 }
+      { expectedVersion: 2, reason: { reasonCode: "content_correction" } }
     );
     expect(retried.version).toBe(3);
   });

@@ -510,12 +510,15 @@ describe("API server base", () => {
       method: "PATCH",
       url: `/v1/resources/${created.json().id}`,
       payload: {
-        name: "Paid Forecast API"
+        name: "Paid Forecast API",
+        version: 1,
+        reasonCode: "content_correction"
       }
     });
     const deleted = await app.inject({
       method: "DELETE",
-      url: `/v1/resources/${created.json().id}`
+      url: `/v1/resources/${created.json().id}`,
+      headers: { "if-match": "2", "x-reason-code": "seller_request" }
     });
 
     expect(listed.json().resources).toHaveLength(1);

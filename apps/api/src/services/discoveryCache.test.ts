@@ -150,7 +150,11 @@ describe("versioned discovery cache", () => {
     expect(store.listCalls).toBe(2);
 
     // Updates invalidate the same way.
-    await store.updateResource(created.id, { name: "Weather Two Renamed" }, { expectedVersion: 1 });
+    await store.updateResource(
+      created.id,
+      { name: "Weather Two Renamed" },
+      { expectedVersion: 1, reason: { reasonCode: "content_correction" } }
+    );
     const fourth = await discovery.browse({});
     expect(fourth.resources.map((resource) => resource.name)).toContain("Weather Two Renamed");
     expect(store.listCalls).toBe(3);
@@ -163,10 +167,17 @@ describe("versioned discovery cache", () => {
     const versionBefore = await store.getCatalogVersion();
 
     await expect(
-      store.updateResource(created.id, { name: "Stale Write" }, { expectedVersion: 99 })
+      store.updateResource(
+        created.id,
+        { name: "Stale Write" },
+        { expectedVersion: 99, reason: { reasonCode: "content_correction" } }
+      )
     ).rejects.toMatchObject({ code: "RESOURCE_VERSION_CONFLICT" });
     await expect(
-      store.softDeleteResource("missing", seller.id, { expectedVersion: 1 })
+      store.softDeleteResource("missing", seller.id, {
+        expectedVersion: 1,
+        reason: { reasonCode: "seller_request" }
+      })
     ).rejects.toMatchObject({ code: "RESOURCE_NOT_FOUND" });
 
     expect(await store.getCatalogVersion()).toBe(versionBefore);
@@ -188,7 +199,11 @@ describe("versioned discovery cache", () => {
     const resources = await store.listResources({});
     await Promise.all(
       resources.resources.map((resource) =>
-        store.updateResource(resource.id, { description: "Updated." }, { expectedVersion: 1 })
+        store.updateResource(
+          resource.id,
+          { description: "Updated." },
+          { expectedVersion: 1, reason: { reasonCode: "content_correction" } }
+        )
       )
     );
     expect(await store.getCatalogVersion()).toBe(start + 20);
@@ -201,10 +216,10 @@ describe("versioned discovery cache", () => {
       resources: [{ name: "Weather One" }]
     });
 
-    await sellerService.suspendSeller(seller.id, "operator review");
+    await sellerService.suspendSeller(seller.id, { reasonCode: "operator_review" });
     await expect(discovery.browse({})).resolves.toMatchObject({ resources: [] });
 
-    await sellerService.reinstateSeller(seller.id);
+    await sellerService.reinstateSeller(seller.id, { reasonCode: "issue_resolved" });
     await expect(discovery.browse({})).resolves.toMatchObject({
       resources: [{ name: "Weather One" }]
     });

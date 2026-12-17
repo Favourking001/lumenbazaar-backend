@@ -1,7 +1,7 @@
 import { type FastifyInstance, type FastifyRequest } from "fastify";
 import { z } from "zod";
 
-import { type SellerApiKeyPrincipal } from "@lumenbazaar/shared";
+import { type PrivilegedReasonInput, type SellerApiKeyPrincipal } from "@lumenbazaar/shared";
 
 import { applyPrivateNoStore, sendConditionalGet } from "../http/conditional.js";
 import { parseBody, parseIfMatchHeader, parseParams, parseQuery } from "../http/validation.js";
@@ -41,7 +41,8 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceRo
   app.delete("/v1/resources/:id", async (request) => {
     const params = parseParams(request, z.object({ id: z.string().min(1) }));
     return options.resourceService.deleteResource(params.id, getSellerContext(request), {
-      expectedVersion: parseIfMatchHeader(request)
+      expectedVersion: parseIfMatchHeader(request),
+      reason: parseReason(request)
     });
   });
 
@@ -63,25 +64,29 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceRo
   });
 
   app.post("/v1/resources/:id/rollback", async (request) => {
-    const params = parseParams(
+    const params = parseParams(request, z.object({ id: z.string().min(1) }));
+    const body = parseBody(
       request,
-      z.object({ id: z.string().min(1), version: z.coerce.number().int().positive() })
+      z.object({
+        version: z.number().int().positive(),
+        reasonCode: z.string().optional(),
+        reasonNote: z.string().nullable().optional()
+      })
     );
     return options.resourceService.rollbackResource(
       params.id,
-      params.version,
+      body.version,
       getSellerContext(request),
-      { expectedVersion: parseIfMatchHeader(request) }
+      { expectedVersion: parseIfMatchHeader(request), reason: body }
     );
   });
 
   app.post("/v1/resources/:id/restore", async (request) => {
     const params = parseParams(request, z.object({ id: z.string().min(1) }));
-    return options.resourceService.restoreResource(
-      params.id,
-      getSellerContext(request),
-      { expectedVersion: parseIfMatchHeader(request) }
-    );
+    return options.resourceService.restoreResource(params.id, getSellerContext(request), {
+      expectedVersion: parseIfMatchHeader(request),
+      reason: parseReason(request)
+    });
   });
 
   // Authorization-specific: seller-scoped list, never a shared/public validator.
@@ -91,6 +96,32 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceRo
     applyPrivateNoStore(reply);
     return options.resourceService.listResources({ ...query, sellerId: params.sellerId });
   });
+}
+
+const reasonBodySchema = z.object({
+  reasonCode: z.string().optional(),
+  reasonNote: z.string().nullable().optional()
+});
+
+/**
+ * Privileged-mutation reason for body-optional routes (DELETE, restore):
+ * `reasonCode`/`reasonNote` in the JSON body, or the `x-reason-code` /
+ * `x-reason-note` headers for clients that cannot send a DELETE body.
+ * Validation against the operation allowlist happens in the service.
+ */
+function parseReason(request: FastifyRequest): PrivilegedReasonInput {
+  const body = request.body !== null && typeof request.body === "object" ? request.body : undefined;
+  if (body !== undefined) {
+    const parsed = reasonBodySchema.parse(body);
+    if (parsed.reasonCode !== undefined || parsed.reasonNote !== undefined) {
+      return parsed;
+    }
+  }
+  const header = (name: string) => {
+    const value = request.headers[name];
+    return Array.isArray(value) ? value[0] : value;
+  };
+  return { reasonCode: header("x-reason-code"), reasonNote: header("x-reason-note") };
 }
 
 function getSellerContext(

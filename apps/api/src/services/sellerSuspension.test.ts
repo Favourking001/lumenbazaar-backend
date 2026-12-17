@@ -49,7 +49,10 @@ async function suspendedSeller() {
     walletAddress: localIssuerPublicKey,
     domain: "seller.example"
   });
-  await sellerService.suspendSeller(seller.id, "operator review");
+  await sellerService.suspendSeller(seller.id, {
+    reasonCode: "operator_review",
+    reasonNote: "operator review"
+  });
   return { sellerService, seller };
 }
 
@@ -69,14 +72,17 @@ describe("seller suspension enforcement (API)", () => {
     });
     await expect(sellerService.getSellerStatus(seller.id)).resolves.toEqual(activeInfo);
 
-    const suspended = await sellerService.suspendSeller(seller.id, "operator review");
+    const suspended = await sellerService.suspendSeller(seller.id, {
+      reasonCode: "operator_review",
+      reasonNote: "operator review"
+    });
     expect(suspended.status).toBe("suspended");
     expect(suspended.suspendedAt).not.toBeNull();
-    expect(suspended.suspensionReason).toBe("operator review");
+    expect(suspended.suspensionReason).toBe("operator_review");
     const status = await sellerService.getSellerStatus(seller.id);
     expect(status?.status).toBe("suspended");
     expect(status?.suspendedAt).not.toBeNull();
-    expect(status?.suspensionReason).toBe("operator review");
+    expect(status?.suspensionReason).toBe("operator_review");
 
     await expect(sellerService.requireActiveSeller(seller.id, "write")).rejects.toMatchObject({
       code: "SELLER_SUSPENDED",
@@ -88,7 +94,9 @@ describe("seller suspension enforcement (API)", () => {
     await expect(sellerService.requireActiveSeller(seller.id, "read")).resolves.toBeUndefined();
     await expect(sellerService.requireActiveSeller(seller.id, "recovery")).resolves.toBeUndefined();
 
-    const reinstated = await sellerService.reinstateSeller(seller.id);
+    const reinstated = await sellerService.reinstateSeller(seller.id, {
+      reasonCode: "issue_resolved"
+    });
     expect(reinstated).toMatchObject({
       status: "active",
       suspendedAt: null,
@@ -114,17 +122,30 @@ describe("seller suspension enforcement (API)", () => {
     });
     const writable = new ResourceService(testConfig(), activeService);
     const resource = await writable.createResource(resourceInput(activeSeller.id));
-    await activeService.suspendSeller(activeSeller.id, "operator review");
+    await activeService.suspendSeller(activeSeller.id, {
+      reasonCode: "operator_review",
+      reasonNote: "operator review"
+    });
 
     await expect(writable.getResource(resource.id)).resolves.toMatchObject({ id: resource.id });
     await expect(
-      writable.updateResource(resource.id, { name: "Renamed", version: 1 })
+      writable.updateResource(resource.id, {
+        name: "Renamed",
+        version: 1,
+        reasonCode: "content_correction"
+      })
     ).rejects.toMatchObject({ code: "SELLER_SUSPENDED" });
     await expect(
-      writable.deleteResource(resource.id, undefined, { expectedVersion: 1 })
+      writable.deleteResource(resource.id, undefined, {
+        expectedVersion: 1,
+        reason: { reasonCode: "seller_request" }
+      })
     ).rejects.toMatchObject({ code: "SELLER_SUSPENDED" });
     await expect(
-      writable.rollbackResource(resource.id, 1, undefined, { expectedVersion: 1 })
+      writable.rollbackResource(resource.id, 1, undefined, {
+        expectedVersion: 1,
+        reason: { reasonCode: "defective_update" }
+      })
     ).rejects.toMatchObject({ code: "SELLER_SUSPENDED" });
     await expect(writable.listResources({ sellerId: activeSeller.id })).resolves.toMatchObject({
       resources: [expect.objectContaining({ id: resource.id })]
@@ -156,7 +177,10 @@ describe("seller suspension enforcement (API)", () => {
       name: "revocable",
       scopes: ["seller:read"]
     });
-    await sellerService.suspendSeller(seller.id, "operator review");
+    await sellerService.suspendSeller(seller.id, {
+      reasonCode: "operator_review",
+      reasonNote: "operator review"
+    });
     const keyServiceWithStore = new SellerApiKeyService(
       preSuspensionKeys.getStore(),
       undefined,
@@ -193,7 +217,10 @@ describe("seller suspension enforcement (API)", () => {
     const endpoint = await preSuspension.createWebhookEndpoint(activeSeller.id, {
       url: "https://seller.example/hook"
     });
-    await activeService.suspendSeller(activeSeller.id, "operator review");
+    await activeService.suspendSeller(activeSeller.id, {
+      reasonCode: "operator_review",
+      reasonNote: "operator review"
+    });
     const gated = new WebhookService(preSuspension.getStore(), undefined, (sellerId: string) =>
       activeService.getSellerStatus(sellerId)
     );
@@ -231,7 +258,10 @@ describe("seller suspension enforcement (API)", () => {
       resources: [expect.objectContaining({ id: resource.id })]
     });
 
-    await sellerService.suspendSeller(seller.id, "operator review");
+    await sellerService.suspendSeller(seller.id, {
+      reasonCode: "operator_review",
+      reasonNote: "operator review"
+    });
 
     await expect(discovery.browse({})).resolves.toMatchObject({ resources: [] });
     await expect(search.search({ q: "weather" })).resolves.toMatchObject({ resources: [] });

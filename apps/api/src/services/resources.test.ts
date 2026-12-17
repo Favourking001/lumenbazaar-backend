@@ -62,10 +62,12 @@ describe("ResourceService", () => {
 
     const updated = await resourceService.updateResource(resource.id, {
       name: "Paid Forecast API",
-      version: 1
+      version: 1,
+      reasonCode: "content_correction"
     });
     const deleted = await resourceService.deleteResource(resource.id, undefined, {
-      expectedVersion: 2
+      expectedVersion: 2,
+      reason: { reasonCode: "seller_request" }
     });
 
     expect(updated.name).toBe("Paid Forecast API");
@@ -173,7 +175,8 @@ describe("ResourceService", () => {
 
       const updated = await service.updateResource(resource.id, {
         name: "Paid Forecast API",
-        version: 1
+        version: 1,
+        reasonCode: "content_correction"
       });
       expect(updated.name).toBe("Paid Forecast API");
       expect(updated.version).toBe(2);
@@ -194,8 +197,16 @@ describe("ResourceService", () => {
         domain: "seller.example"
       });
       const resource = await service.createResource(resourceInput(seller.id));
-      await service.updateResource(resource.id, { name: "v2", version: 1 });
-      await service.updateResource(resource.id, { name: "v3", version: 2 });
+      await service.updateResource(resource.id, {
+        name: "v2",
+        version: 1,
+        reasonCode: "content_correction"
+      });
+      await service.updateResource(resource.id, {
+        name: "v3",
+        version: 2,
+        reasonCode: "content_correction"
+      });
 
       const versions = await service.listResourceVersions(resource.id);
       expect(versions.map((version) => version.version)).toEqual([1, 2, 3]);
@@ -218,10 +229,15 @@ describe("ResourceService", () => {
         domain: "seller.example"
       });
       const resource = await service.createResource(resourceInput(seller.id));
-      await service.updateResource(resource.id, { name: "v2", version: 1 });
+      await service.updateResource(resource.id, {
+        name: "v2",
+        version: 1,
+        reasonCode: "content_correction"
+      });
 
       const rolledBack = await service.rollbackResource(resource.id, 1, undefined, {
-        expectedVersion: 2
+        expectedVersion: 2,
+        reason: { reasonCode: "defective_update" }
       });
 
       expect(rolledBack.version.version).toBe(3);
@@ -248,7 +264,10 @@ describe("ResourceService", () => {
       const resource = await service.createResource(resourceInput(seller.id));
 
       await expect(
-        service.rollbackResource(resource.id, 42, undefined, { expectedVersion: 1 })
+        service.rollbackResource(resource.id, 42, undefined, {
+          expectedVersion: 1,
+          reason: { reasonCode: "defective_update" }
+        })
       ).rejects.toMatchObject({
         code: "RESOURCE_VERSION_NOT_FOUND"
       });
@@ -262,11 +281,18 @@ describe("ResourceService", () => {
         domain: "seller.example"
       });
       const resource = await service.createResource(resourceInput(seller.id));
-      await service.updateResource(resource.id, { name: "v2", version: 1 });
+      await service.updateResource(resource.id, {
+        name: "v2",
+        version: 1,
+        reasonCode: "content_correction"
+      });
       const latest = (await store.getLatestVersion(resource.id))!.version;
 
       await expect(
-        service.rollbackResource(resource.id, latest, undefined, { expectedVersion: 2 })
+        service.rollbackResource(resource.id, latest, undefined, {
+          expectedVersion: 2,
+          reason: { reasonCode: "defective_update" }
+        })
       ).rejects.toMatchObject({
         code: "CONFLICT"
       });
@@ -297,10 +323,15 @@ describe("ResourceService", () => {
         domain: "seller.example"
       });
       const resource = await service.createResource(resourceInput(seller.id));
-      await service.updateResource(resource.id, { name: "v2", version: 1 });
+      await service.updateResource(resource.id, {
+        name: "v2",
+        version: 1,
+        reasonCode: "content_correction"
+      });
 
       const rolledBack = await service.rollbackResource(resource.id, 1, undefined, {
-        expectedVersion: 2
+        expectedVersion: 2,
+        reason: { reasonCode: "defective_update" }
       });
 
       expect(jobs.some((job) => job.versionId === rolledBack.version.id)).toBe(true);
@@ -391,7 +422,7 @@ describe("ResourceService", () => {
 
       const updated = await service.updateResource(
         resource.id,
-        { name: "Updated Name", version: 1 },
+        { name: "Updated Name", version: 1, reasonCode: "content_correction" },
         {
           sellerId: seller.id,
           auditable: true
@@ -461,7 +492,7 @@ describe("ResourceService", () => {
           sellerId: seller.id,
           auditable: true
         },
-        { expectedVersion: 1 }
+        { expectedVersion: 1, reason: { reasonCode: "seller_request" } }
       );
 
       expect(deleted.status).toBe("inactive");
@@ -511,7 +542,11 @@ describe("ResourceService", () => {
         domain: "seller.example"
       });
       const resource = await service.createResource(resourceInput(seller.id));
-      await service.updateResource(resource.id, { name: "v2", version: 1 });
+      await service.updateResource(resource.id, {
+        name: "v2",
+        version: 1,
+        reasonCode: "content_correction"
+      });
 
       const rolledBack = await service.rollbackResource(
         resource.id,
@@ -520,7 +555,7 @@ describe("ResourceService", () => {
           sellerId: seller.id,
           auditable: true
         },
-        { expectedVersion: 2 }
+        { expectedVersion: 2, reason: { reasonCode: "defective_update" } }
       );
 
       expect(rolledBack.resource.name).toBe("Paid Weather API");
@@ -539,7 +574,11 @@ describe("ResourceService", () => {
         domain: "seller2.example"
       });
       const resource = await service.createResource(resourceInput(seller1.id));
-      await service.updateResource(resource.id, { name: "v2", version: 1 });
+      await service.updateResource(resource.id, {
+        name: "v2",
+        version: 1,
+        reasonCode: "content_correction"
+      });
 
       // Seller 2's API key tries to rollback Seller 1's resource
       await expect(
@@ -584,7 +623,7 @@ describe("ResourceService", () => {
       // Unauthenticated update
       const updated = await service.updateResource(
         resource.id,
-        { name: "Updated", version: 1 },
+        { name: "Updated", version: 1, reasonCode: "content_correction" },
         undefined
       );
       expect(updated.name).toBe("Updated");
@@ -656,7 +695,8 @@ describe("ResourceService", () => {
 
       const updated = await service.updateResource(resource.id, {
         name: "Paid Forecast API",
-        version: 1
+        version: 1,
+        reasonCode: "content_correction"
       });
       expect(updated.version).toBe(2);
       expect(updated.name).toBe("Paid Forecast API");
@@ -669,10 +709,18 @@ describe("ResourceService", () => {
 
     it("rejects a stale write with a typed conflict and leaves the resource untouched", async () => {
       const { service, resource } = await createResource();
-      await service.updateResource(resource.id, { name: "v2", version: 1 });
+      await service.updateResource(resource.id, {
+        name: "v2",
+        version: 1,
+        reasonCode: "content_correction"
+      });
 
       await expect(
-        service.updateResource(resource.id, { name: "stale write", version: 1 })
+        service.updateResource(resource.id, {
+          name: "stale write",
+          version: 1,
+          reasonCode: "content_correction"
+        })
       ).rejects.toMatchObject({
         code: "RESOURCE_VERSION_CONFLICT",
         statusCode: 409,
@@ -688,15 +736,24 @@ describe("ResourceService", () => {
       const { service, resource } = await createResource();
 
       await expect(
-        service.updateResource(resource.id, { name: "no precondition" })
+        service.updateResource(resource.id, {
+          name: "no precondition",
+          reasonCode: "content_correction"
+        })
       ).rejects.toMatchObject({
         code: "VALIDATION_FAILED",
         message: expect.stringMatching(/expected resource version is required/i)
       });
-      await expect(service.deleteResource(resource.id)).rejects.toMatchObject({
+      await expect(
+        service.deleteResource(resource.id, undefined, { reason: { reasonCode: "seller_request" } })
+      ).rejects.toMatchObject({
         code: "VALIDATION_FAILED"
       });
-      await expect(service.rollbackResource(resource.id, 1)).rejects.toMatchObject({
+      await expect(
+        service.rollbackResource(resource.id, 1, undefined, {
+          reason: { reasonCode: "defective_update" }
+        })
+      ).rejects.toMatchObject({
         code: "VALIDATION_FAILED"
       });
     });
@@ -707,17 +764,23 @@ describe("ResourceService", () => {
       // Header says 1 (current), body says 99 (stale): the header wins.
       const updated = await service.updateResource(
         resource.id,
-        { name: "header wins", version: 99 },
+        { name: "header wins", version: 99, reasonCode: "content_correction" },
         undefined,
-        { expectedVersion: 1 }
+        { expectedVersion: 1, reason: { reasonCode: "content_correction" } }
       );
       expect(updated.version).toBe(2);
 
       // Header says 99 (stale), body says 2 (current): the header still wins.
       await expect(
-        service.updateResource(resource.id, { name: "stale header", version: 2 }, undefined, {
-          expectedVersion: 99
-        })
+        service.updateResource(
+          resource.id,
+          { name: "stale header", version: 2, reasonCode: "content_correction" },
+          undefined,
+          {
+            expectedVersion: 99,
+            reason: { reasonCode: "content_correction" }
+          }
+        )
       ).rejects.toMatchObject({ code: "RESOURCE_VERSION_CONFLICT" });
     });
 
@@ -725,8 +788,16 @@ describe("ResourceService", () => {
       const { service, resource } = await createResource();
 
       const attempts = await Promise.allSettled([
-        service.updateResource(resource.id, { name: "writer A", version: 1 }),
-        service.updateResource(resource.id, { name: "writer B", version: 1 })
+        service.updateResource(resource.id, {
+          name: "writer A",
+          version: 1,
+          reasonCode: "content_correction"
+        }),
+        service.updateResource(resource.id, {
+          name: "writer B",
+          version: 1,
+          reasonCode: "content_correction"
+        })
       ]);
       const fulfilled = attempts.filter((attempt) => attempt.status === "fulfilled");
       const rejected = attempts.filter((attempt) => attempt.status === "rejected");
@@ -754,17 +825,25 @@ describe("ResourceService", () => {
 
     it("guards the delete lifecycle mutation with the same precondition", async () => {
       const { service, resource } = await createResource();
-      await service.updateResource(resource.id, { name: "v2", version: 1 });
+      await service.updateResource(resource.id, {
+        name: "v2",
+        version: 1,
+        reasonCode: "content_correction"
+      });
 
       await expect(
-        service.deleteResource(resource.id, undefined, { expectedVersion: 1 })
+        service.deleteResource(resource.id, undefined, {
+          expectedVersion: 1,
+          reason: { reasonCode: "seller_request" }
+        })
       ).rejects.toMatchObject({
         code: "RESOURCE_VERSION_CONFLICT",
         details: { expectedVersion: 1, currentVersion: 2 }
       });
 
       const deleted = await service.deleteResource(resource.id, undefined, {
-        expectedVersion: 2
+        expectedVersion: 2,
+        reason: { reasonCode: "seller_request" }
       });
       expect(deleted.status).toBe("inactive");
       expect(deleted.version).toBe(3);
@@ -772,17 +851,25 @@ describe("ResourceService", () => {
 
     it("guards rollback with the same precondition and increments the version", async () => {
       const { service, resource } = await createResource();
-      await service.updateResource(resource.id, { name: "v2", version: 1 });
+      await service.updateResource(resource.id, {
+        name: "v2",
+        version: 1,
+        reasonCode: "content_correction"
+      });
 
       await expect(
-        service.rollbackResource(resource.id, 1, undefined, { expectedVersion: 1 })
+        service.rollbackResource(resource.id, 1, undefined, {
+          expectedVersion: 1,
+          reason: { reasonCode: "defective_update" }
+        })
       ).rejects.toMatchObject({
         code: "RESOURCE_VERSION_CONFLICT",
         details: { expectedVersion: 1, currentVersion: 2 }
       });
 
       const rolledBack = await service.rollbackResource(resource.id, 1, undefined, {
-        expectedVersion: 2
+        expectedVersion: 2,
+        reason: { reasonCode: "defective_update" }
       });
       expect(rolledBack.resource.name).toBe("Paid Weather API");
       expect(rolledBack.resource.version).toBe(3);

@@ -16,7 +16,10 @@ import {
   encodeCursor,
   maxResultWindow,
   normalizeLimit,
-  validateRouteTemplate
+  validatePrivilegedReason,
+  validateRouteTemplate,
+  type PrivilegedReason,
+  type PrivilegedReasonInput
 } from "@lumenbazaar/shared";
 import {
   assertStellarPublicKey,
@@ -56,7 +59,15 @@ export const updateResourceSchema = createResourceSchema.partial().omit({ seller
    * read. The update only applies when it still matches the stored version.
    * Equivalent to the `If-Match` header; the header wins when both are sent.
    */
-  version: z.number().int().positive().optional()
+  version: z.number().int().positive().optional(),
+  /**
+   * Privileged-mutation reason: a stable reason code from the
+   * `resource.update` allowlist, plus an optional bounded note. Required;
+   * validated by the service before any state change and persisted on the
+   * audit record, never on the resource itself.
+   */
+  reasonCode: z.string().optional(),
+  reasonNote: z.string().nullable().optional()
 });
 
 export const listResourcesSchema = z.object({
@@ -83,6 +94,20 @@ export type ResourceMutationOptions = {
    * stored version; otherwise the store throws RESOURCE_VERSION_CONFLICT.
    */
   expectedVersion: number;
+  /**
+   * Privileged-mutation reason. Required: a stable reason code from the
+   * operation's allowlist plus an optional bounded note. Stores validate it
+   * again at the persistence boundary and fail closed without it.
+   */
+  reason: PrivilegedReasonInput;
+  /** Actor recorded on the privileged audit row; defaults to the system. */
+  actor?: { actorId: string; actorType: "seller" | "system" };
+};
+
+export type ResourceMutationServiceOptions = {
+  expectedVersion?: number | undefined;
+  /** Privileged-mutation reason; required, validated before any state change. */
+  reason?: PrivilegedReasonInput | undefined;
 };
 
 export type ResourceStore = {
@@ -204,6 +229,7 @@ export class InMemoryResourceStore implements ResourceStore {
     input: UpdateResourceInput,
     options: ResourceMutationOptions
   ) {
+    validatePrivilegedReason("resource.update", options.reason);
     const existing = this.resources.get(resourceId);
 
     if (existing === undefined) {
@@ -317,6 +343,7 @@ export class InMemoryResourceStore implements ResourceStore {
     metadata: JsonObject,
     options: ResourceMutationOptions
   ) {
+    validatePrivilegedReason("resource.rollback", options.reason);
     const existing = this.resources.get(resourceId);
     if (existing === undefined) {
       throw new LumenError("RESOURCE_NOT_FOUND", "Resource was not found.");
@@ -376,6 +403,7 @@ export class InMemoryResourceStore implements ResourceStore {
     deletedBy: string,
     options: ResourceMutationOptions
   ) {
+    validatePrivilegedReason("resource.soft_delete", options.reason);
     const existing = this.resources.get(resourceId);
     if (existing === undefined) {
       throw new LumenError("RESOURCE_NOT_FOUND", "Resource was not found.");
@@ -402,6 +430,7 @@ export class InMemoryResourceStore implements ResourceStore {
   }
 
   async restoreResource(resourceId: string, options: ResourceMutationOptions) {
+    validatePrivilegedReason("resource.restore", options.reason);
     const existing = this.resources.get(resourceId);
     if (existing === undefined) {
       throw new LumenError("RESOURCE_NOT_FOUND", "Resource was not found.");
@@ -569,8 +598,9 @@ export class ResourceService {
     resourceId: string,
     input: unknown,
     sellerContext?: { sellerId: string; auditable: boolean },
-    options?: { expectedVersion?: number | undefined }
+    options?: ResourceMutationServiceOptions
   ) {
+    const patch = updateResourceSchema.parse(input);
     const existing = await this.getResource(resourceId);
 
     // Enforce seller ownership when seller context is provided (authenticated request)
@@ -590,7 +620,8 @@ export class ResourceService {
       throw new LumenError("FORBIDDEN", "API key does not own this resource.");
     }
 
-    const patch = updateResourceSchema.parse(input);
+    // Fail closed: no valid reason code, no mutation.
+    const reason = validatePrivilegedReason("resource.update", options?.reason ?? patch);
     const expectedVersion = resolveExpectedVersion(options?.expectedVersion, patch.version);
     const normalized = normalizeResourceInput(mergeResourcePatch(existing, patch), this.config);
 
@@ -602,7 +633,12 @@ export class ResourceService {
       normalized.routeTemplate,
       seller.domain
     );
-    const updated = await this.store.updateResource(resourceId, normalized, { expectedVersion });
+    const updated = await this.store.updateResource(resourceId, normalized, {
+      expectedVersion,
+      reason,
+      actor: mutationActor(sellerContext)
+    });
+    await this.recordPrivilegedAudit("resource.update", resourceId, sellerContext, reason);
     await this.queueLatestVersion(updated.id);
     return updated;
   }
@@ -610,7 +646,7 @@ export class ResourceService {
   async deleteResource(
     resourceId: string,
     sellerContext?: { sellerId: string; auditable: boolean },
-    options?: { expectedVersion?: number | undefined }
+    options?: ResourceMutationServiceOptions
   ) {
     const existing = await this.getResource(resourceId);
 
@@ -631,20 +667,25 @@ export class ResourceService {
       throw new LumenError("FORBIDDEN", "API key does not own this resource.");
     }
 
+    const reason = validatePrivilegedReason("resource.soft_delete", options?.reason);
     const expectedVersion = resolveExpectedVersion(options?.expectedVersion, undefined);
     const deleterId = sellerContext?.sellerId ?? "unknown";
 
     const softDeleted = await this.store.softDeleteResource(resourceId, deleterId, {
-      expectedVersion
+      expectedVersion,
+      reason,
+      actor: mutationActor(sellerContext)
     });
 
     await this.auditLogService?.record({
       action: "resource.soft_delete",
-      actorType: "seller",
+      actorType: sellerContext === undefined ? "system" : "seller",
       actorId: deleterId,
       targetType: "resource",
       targetId: resourceId,
       metadata: {
+        reasonCode: reason.reasonCode,
+        reasonNote: reason.reasonNote,
         restoreDeadline: softDeleted.restoreDeadline
       }
     });
@@ -655,7 +696,7 @@ export class ResourceService {
   async restoreResource(
     resourceId: string,
     sellerContext?: { sellerId: string; auditable: boolean },
-    options?: { expectedVersion?: number | undefined }
+    options?: ResourceMutationServiceOptions
   ) {
     const existing = await this.getResource(resourceId);
 
@@ -676,6 +717,8 @@ export class ResourceService {
       throw new LumenError("FORBIDDEN", "API key does not own this resource.");
     }
 
+    const reason = validatePrivilegedReason("resource.restore", options?.reason);
+
     // Verify resource is soft-deleted
     if (existing.deletedAt === null || existing.deletedAt === undefined) {
       throw new LumenError(
@@ -694,7 +737,11 @@ export class ResourceService {
 
     // Check restoration window
     const { isWithinRestorationWindow } = await import("@lumenbazaar/shared");
-    if (!isWithinRestorationWindow(existing.restoreDeadline)) {
+    if (
+      !isWithinRestorationWindow(
+        existing.restoreDeadline ? new Date(existing.restoreDeadline) : null
+      )
+    ) {
       throw new LumenError(
         "RESTORE_WINDOW_EXPIRED",
         "Restoration window has expired. Resource can no longer be restored."
@@ -702,15 +749,21 @@ export class ResourceService {
     }
 
     const expectedVersion = resolveExpectedVersion(options?.expectedVersion, undefined);
-    const restored = await this.store.restoreResource(resourceId, { expectedVersion });
+    const restored = await this.store.restoreResource(resourceId, {
+      expectedVersion,
+      reason,
+      actor: mutationActor(sellerContext)
+    });
 
     await this.auditLogService?.record({
       action: "resource.restore",
-      actorType: "seller",
-      actorId: sellerContext?.sellerId ?? "unknown",
+      actorType: sellerContext === undefined ? "system" : "seller",
+      actorId: sellerContext?.sellerId ?? "internal",
       targetType: "resource",
       targetId: resourceId,
       metadata: {
+        reasonCode: reason.reasonCode,
+        reasonNote: reason.reasonNote,
         restoredAt: new Date().toISOString()
       }
     });
@@ -741,7 +794,7 @@ export class ResourceService {
     resourceId: string,
     targetVersion: number,
     sellerContext?: { sellerId: string; auditable: boolean },
-    options?: { expectedVersion?: number | undefined }
+    options?: ResourceMutationServiceOptions
   ) {
     const existing = await this.getResource(resourceId);
 
@@ -763,6 +816,7 @@ export class ResourceService {
       throw new LumenError("FORBIDDEN", "API key does not own this resource.");
     }
 
+    const reason = validatePrivilegedReason("resource.rollback", options?.reason);
     await this.sellerService.requireActiveSeller(existing.sellerId, "write");
 
     const expectedVersion = resolveExpectedVersion(options?.expectedVersion, undefined);
@@ -787,14 +841,35 @@ export class ResourceService {
       resourceId,
       target.metadata as unknown as UpdateResourceInput,
       metadata,
-      { expectedVersion }
+      { expectedVersion, reason, actor: mutationActor(sellerContext) }
     );
+    await this.recordPrivilegedAudit("resource.rollback", resourceId, sellerContext, reason, {
+      targetVersion
+    });
     await this.queueLatestVersion(resource.id);
     return { resource, version };
   }
 
   getStore() {
     return this.store;
+  }
+
+  /** Expose safe reason metadata (code + redacted note) on the audit log. */
+  private async recordPrivilegedAudit(
+    action: "resource.update" | "resource.rollback",
+    resourceId: string,
+    sellerContext: { sellerId: string; auditable: boolean } | undefined,
+    reason: PrivilegedReason,
+    extra: Record<string, unknown> = {}
+  ) {
+    await this.auditLogService?.record({
+      action,
+      actorType: sellerContext === undefined ? "system" : "seller",
+      actorId: sellerContext?.sellerId ?? "internal",
+      targetType: "resource",
+      targetId: resourceId,
+      metadata: { reasonCode: reason.reasonCode, reasonNote: reason.reasonNote, ...extra }
+    });
   }
 
   private async queueLatestVersion(resourceId: string) {
@@ -807,6 +882,12 @@ export class ResourceService {
       });
     }
   }
+}
+
+function mutationActor(sellerContext: { sellerId: string } | undefined) {
+  return sellerContext === undefined
+    ? { actorId: "internal", actorType: "system" as const }
+    : { actorId: sellerContext.sellerId, actorType: "seller" as const };
 }
 
 function normalizeResourceInput<T extends CreateResourceInput | (Resource & UpdateResourceInput)>(
