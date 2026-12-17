@@ -11,14 +11,14 @@
     {
       "name": "openapi.json",
       "path": "docs/api/openapi.json",
-      "checksum": "1c362fd33587449918240414f6693b501a0c677ba7eb7199d000feac558aed63",
-      "bytes": 317745
+      "checksum": "9cb3101ba01ad064ae57de245a1f556a37373e1b9f928ebd5149a6e10de8fd41",
+      "bytes": 321267
     },
     {
       "name": "openapi.md",
       "path": "docs/api/openapi.md",
-      "checksum": "3f04a74de005719f5a918875e2331160b5b94a14e4079a937a0bb19c9675b73a",
-      "bytes": 13605
+      "checksum": "7954d944c355dd9c1b123b0dcfb1658b4eca2c82ee495e70af03c6ffe7c84e70",
+      "bytes": 14743
     },
     {
       "name": "conformance.json",

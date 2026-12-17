@@ -48,7 +48,7 @@
     "/health": {
       "get": {
         "operationId": "getHealth",
-        "summary": "Liveness probe — returns 200 while the process is running. Performs no I/O.",
+        "summary": "Liveness probe — returns 200 while the process is running, with public build and revision metadata. Performs no I/O.",
         "tags": ["metadata"],
         "responses": {
           "200": {
@@ -75,12 +75,36 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["ok", "service", "app"],
+                  "required": [
+                    "ok",
+                    "service",
+                    "app",
+                    "commit",
+                    "build",
+                    "openApiRevision",
+                    "runtimeCapabilityRevision"
+                  ],
                   "additionalProperties": false,
                   "properties": {
                     "ok": { "type": "boolean", "enum": [true] },
                     "service": { "type": "string" },
-                    "app": { "type": "string" }
+                    "app": { "type": "string" },
+                    "commit": {
+                      "type": "string",
+                      "description": "Public and stable. Source commit this build was produced from (hex object id), or \"unknown\" when it cannot be determined."
+                    },
+                    "build": {
+                      "type": "string",
+                      "description": "Public and stable. Deterministic build identifier derived from the API version and commit (for example \"0.1.0+000ec312cbd7\"), or \"unknown\" when the commit is unknown."
+                    },
+                    "openApiRevision": {
+                      "type": "string",
+                      "description": "Public and stable. \"sha256:<hex>\" revision of the canonical OpenAPI document this process serves; identical builds report identical revisions. \"unknown\" if it cannot be computed."
+                    },
+                    "runtimeCapabilityRevision": {
+                      "type": "string",
+                      "description": "Public and stable. \"sha256:<hex>\" revision of the sorted runtime capability set (registered scheme/network pairs) in this process, or \"unknown\" before the capability registry is built."
+                    }
                   }
                 }
               }
@@ -777,7 +801,7 @@
     "/version": {
       "get": {
         "operationId": "getVersion",
-        "summary": "Return backend version and environment.",
+        "summary": "Return backend version, public build and revision metadata, and environment.",
         "tags": ["metadata"],
         "responses": {
           "200": {
@@ -801,7 +825,45 @@
               }
             },
             "content": {
-              "application/json": { "schema": { "type": "object", "additionalProperties": true } }
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "service",
+                    "version",
+                    "commit",
+                    "build",
+                    "openApiRevision",
+                    "runtimeCapabilityRevision",
+                    "environment"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "service": { "type": "string" },
+                    "version": { "type": "string", "description": "API version of this build." },
+                    "commit": {
+                      "type": "string",
+                      "description": "Public and stable. Source commit this build was produced from (hex object id), or \"unknown\" when it cannot be determined."
+                    },
+                    "build": {
+                      "type": "string",
+                      "description": "Public and stable. Deterministic build identifier derived from the API version and commit (for example \"0.1.0+000ec312cbd7\"), or \"unknown\" when the commit is unknown."
+                    },
+                    "openApiRevision": {
+                      "type": "string",
+                      "description": "Public and stable. \"sha256:<hex>\" revision of the canonical OpenAPI document this process serves; identical builds report identical revisions. \"unknown\" if it cannot be computed."
+                    },
+                    "runtimeCapabilityRevision": {
+                      "type": "string",
+                      "description": "Public and stable. \"sha256:<hex>\" revision of the sorted runtime capability set (registered scheme/network pairs) in this process, or \"unknown\" before the capability registry is built."
+                    },
+                    "environment": {
+                      "type": "string",
+                      "enum": ["local", "testnet", "staging", "mainnet"]
+                    }
+                  }
+                }
+              }
             }
           },
           "429": {

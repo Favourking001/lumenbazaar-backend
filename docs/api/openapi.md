@@ -16,13 +16,24 @@ x402 package version: `2.28.0`
 - Supported schemes: `exact`, `upto`
 - Supported networks: `stellar:testnet`, `stellar:pubnet`
 
+## Build and revision metadata
+
+`GET /health` and `GET /version` carry public, stable build and revision metadata so clients and operators can detect mixed or incompatible replicas. The same build always reports the same values:
+
+- `commit` — source commit the build was produced from (hex object id), or `"unknown"`.
+- `build` — deterministic build identifier derived from the API version and commit (for example `"0.1.0+000ec312cbd7"`), or `"unknown"` when the commit is unknown.
+- `openApiRevision` — `"sha256:<hex>"` revision of the canonical OpenAPI document the process serves, or `"unknown"` if it cannot be computed.
+- `runtimeCapabilityRevision` — `"sha256:<hex>"` revision of the sorted runtime capability set (registered scheme/network pairs) in the process, or `"unknown"` before the capability registry is built.
+
+These fields are public and stable: they never contain host paths, secrets, or environment values, and revisions are one-way hashes. Metadata generation performs no I/O and is fail-closed — a field that cannot be determined is reported as `"unknown"` and never affects the `/health` liveness result.
+
 ## Endpoints
 
 | Method | Path                                             | Summary                                                                                                                                                                                                                           |
 | ------ | ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| GET    | `/health`                                        | Liveness probe — returns 200 while the process is running. Performs no I/O.                                                                                                                                                       |
+| GET    | `/health`                                        | Liveness probe — returns 200 while the process is running, with public build and revision metadata. Performs no I/O.                                                                                                              |
 | GET    | `/ready`                                         | Readiness probe — actively checks all dependencies and returns 503 if any required dependency is unavailable.                                                                                                                     |
-| GET    | `/version`                                       | Return backend version and environment.                                                                                                                                                                                           |
+| GET    | `/version`                                       | Return backend version, public build and revision metadata, and environment.                                                                                                                                                      |
 | GET    | `/v1/networks`                                   | List configured Stellar networks and assets.                                                                                                                                                                                      |
 | GET    | `/v1/supported`                                  | List supported x402 payment schemes.                                                                                                                                                                                              |
 | POST   | `/v1/verify`                                     | Verify an exact Stellar x402 payment payload. The transaction memo and payment destinations are checked against the memo and muxed-account policy before verification.                                                            |

@@ -248,11 +248,17 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
   const receiptService =
     options.receiptService ?? new ReceiptService({ receiptStore: paymentPersistence.receiptStore });
 
+  // Declared before the metadata routes so health responses can report the
+  // runtime capability revision; populated below (injected registry, or
+  // built in onReady). Until then the revision is reported as "unknown".
+  let capRegistry: CapabilityRegistry | undefined = options.capabilityRegistry;
+
   registerMetadataRoutes(app, {
     config,
     metrics: metricsService,
     readiness: readinessService,
-    operationalMetrics
+    operationalMetrics,
+    capabilities: () => capRegistry?.getSupportedSchemes()
   });
   const verificationService =
     options.verificationService ??
@@ -318,8 +324,8 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
     );
   // ── Capability registry ──────────────────────────────────────────────────────
   // Built asynchronously in onReady so adapter startup checks complete before
-  // traffic is accepted. Tests may inject a pre-built registry via options.
-  let capRegistry: CapabilityRegistry | undefined = options.capabilityRegistry;
+  // traffic is accepted. Tests may inject a pre-built registry via options
+  // (assigned to capRegistry above, before the metadata routes).
 
   // When no pre-built registry is provided, construct one in onReady.
   if (capRegistry === undefined) {

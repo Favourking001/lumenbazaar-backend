@@ -48,14 +48,60 @@ const jsonObject: SchemaObject = {
   additionalProperties: true
 };
 
+/**
+ * Public, stable build/revision metadata carried by health responses so
+ * clients and operators can detect mixed or incompatible replicas. Every
+ * field is safe to expose unauthenticated: no host paths, secrets, or
+ * environment values are included, revisions are one-way hashes, and any
+ * value that cannot be determined is reported as "unknown" without
+ * affecting liveness.
+ */
+const buildMetadataProperties: SchemaObject = {
+  commit: {
+    type: "string",
+    description:
+      'Public and stable. Source commit this build was produced from (hex object id), or "unknown" when it cannot be determined.'
+  },
+  build: {
+    type: "string",
+    description:
+      'Public and stable. Deterministic build identifier derived from the API version and commit (for example "0.1.0+000ec312cbd7"), or "unknown" when the commit is unknown.'
+  },
+  openApiRevision: {
+    type: "string",
+    description:
+      'Public and stable. "sha256:<hex>" revision of the canonical OpenAPI document this process serves; identical builds report identical revisions. "unknown" if it cannot be computed.'
+  },
+  runtimeCapabilityRevision: {
+    type: "string",
+    description:
+      'Public and stable. "sha256:<hex>" revision of the sorted runtime capability set (registered scheme/network pairs) in this process, or "unknown" before the capability registry is built.'
+  }
+};
+
+const buildMetadataFields = ["commit", "build", "openApiRevision", "runtimeCapabilityRevision"];
+
 const livenessResponse: SchemaObject = {
   type: "object",
-  required: ["ok", "service", "app"],
+  required: ["ok", "service", "app", ...buildMetadataFields],
   additionalProperties: false,
   properties: {
     ok: { type: "boolean", enum: [true] },
     service: { type: "string" },
-    app: { type: "string" }
+    app: { type: "string" },
+    ...buildMetadataProperties
+  }
+};
+
+const versionResponse: SchemaObject = {
+  type: "object",
+  required: ["service", "version", ...buildMetadataFields, "environment"],
+  additionalProperties: false,
+  properties: {
+    service: { type: "string" },
+    version: { type: "string", description: "API version of this build." },
+    ...buildMetadataProperties,
+    environment: { type: "string", enum: ["local", "testnet", "staging", "mainnet"] }
   }
 };
 
@@ -785,7 +831,8 @@ export const apiRouteContracts: RouteContract[] = [
     method: "get",
     path: "/health",
     operationId: "getHealth",
-    summary: "Liveness probe — returns 200 while the process is running. Performs no I/O.",
+    summary:
+      "Liveness probe — returns 200 while the process is running, with public build and revision metadata. Performs no I/O.",
     tags: ["metadata"],
     response: livenessResponse
   },
@@ -803,9 +850,9 @@ export const apiRouteContracts: RouteContract[] = [
     method: "get",
     path: "/version",
     operationId: "getVersion",
-    summary: "Return backend version and environment.",
+    summary: "Return backend version, public build and revision metadata, and environment.",
     tags: ["metadata"],
-    response: jsonObject
+    response: versionResponse
   },
   {
     method: "get",
@@ -1480,6 +1527,26 @@ export function renderOpenApiMarkdown(spec: ReturnType<typeof buildOpenApiSpec> 
     `- Core package: \`@x402/core@${releaseInfo?.x402PackageVersion ?? "2.28.0"}\``,
     `- Supported schemes: \`exact\`, \`upto\``,
     `- Supported networks: \`stellar:testnet\`, \`stellar:pubnet\``,
+    "",
+    "## Build and revision metadata",
+    "",
+    "`GET /health` and `GET /version` carry public, stable build and revision metadata so " +
+      "clients and operators can detect mixed or incompatible replicas. The same build always " +
+      "reports the same values:",
+    "",
+    '- `commit` — source commit the build was produced from (hex object id), or `"unknown"`.',
+    "- `build` — deterministic build identifier derived from the API version and commit " +
+      '(for example `"0.1.0+000ec312cbd7"`), or `"unknown"` when the commit is unknown.',
+    '- `openApiRevision` — `"sha256:<hex>"` revision of the canonical OpenAPI document the ' +
+      'process serves, or `"unknown"` if it cannot be computed.',
+    '- `runtimeCapabilityRevision` — `"sha256:<hex>"` revision of the sorted runtime ' +
+      'capability set (registered scheme/network pairs) in the process, or `"unknown"` ' +
+      "before the capability registry is built.",
+    "",
+    "These fields are public and stable: they never contain host paths, secrets, or " +
+      "environment values, and revisions are one-way hashes. Metadata generation performs " +
+      "no I/O and is fail-closed — a field that cannot be determined is reported as " +
+      '`"unknown"` and never affects the `/health` liveness result.',
     "",
     "## Endpoints",
     "",
