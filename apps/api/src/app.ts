@@ -296,7 +296,18 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
     });
   const discoveryService =
     options.discoveryService ??
-    new DiscoveryService(resourceService, (sellerId) => sellerService.getSellerStatus(sellerId));
+    new DiscoveryService(
+      resourceService,
+      (sellerId) => sellerService.getSellerStatus(sellerId),
+      // Versioned discovery cache (issue #152), enabled only when both
+      // services come from catalog persistence: then resource mutations and
+      // seller status changes advance the same catalog version the cache
+      // keys embed. With injected services that sharing is not guaranteed,
+      // so browse stays uncached rather than risk serving stale results.
+      options.resourceService === undefined && options.sellerService === undefined
+        ? { cacheStore: catalogPersistence.discoveryCacheStore }
+        : undefined
+    );
   const searchService =
     options.searchService ??
     new SearchService(

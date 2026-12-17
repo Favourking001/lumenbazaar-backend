@@ -611,3 +611,9 @@ model PaymentStateTransitionAudit {
   @@index([priorStatus, nextStatus])
   @@index([timestamp])
 }
+
+model CatalogVersion {
+  id        String   @id
+  version   BigInt   @default(0)
+  updatedAt DateTime @updatedAt
+}

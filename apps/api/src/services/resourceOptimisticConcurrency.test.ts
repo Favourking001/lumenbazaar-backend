@@ -41,7 +41,21 @@ function createFakeDb(seed: FakeResourceRow) {
   const versionRows: Array<{ resourceId: string; version: number; metadata: unknown }> = [
     { resourceId: seed.id, version: 1, metadata: {} }
   ];
+  const catalogVersion = { value: 0 };
   const tx = {
+    // Raw statements in the mutation transaction: the privileged-audit
+    // advisory lock (no-op here) and the catalog-version advance, which
+    // increments exactly once per committed searchable change.
+    $executeRaw: async (strings: TemplateStringsArray) => {
+      if (strings.join("?").includes('"CatalogVersion"')) {
+        catalogVersion.value += 1;
+      }
+      return 1;
+    },
+    privilegedMutationAudit: {
+      findFirst: async () => null,
+      create: async ({ data }: { data: Record<string, unknown> }) => data
+    },
     resource: {
       findUnique: async ({ where }: { where: { id: string } }) => rows.get(where.id) ?? null,
       findUniqueOrThrow: async ({ where }: { where: { id: string } }) => {
@@ -90,7 +104,7 @@ function createFakeDb(seed: FakeResourceRow) {
   const db = {
     $transaction: async <T>(callback: (client: typeof tx) => Promise<T>): Promise<T> => callback(tx)
   };
-  return { db: db as unknown as PrismaClient, rows, versionRows };
+  return { db: db as unknown as PrismaClient, rows, versionRows, catalogVersion };
 }
 
 function seedRow(version = 1): FakeResourceRow {
@@ -119,7 +133,7 @@ function seedRow(version = 1): FakeResourceRow {
 
 describe("PrismaResourceStore optimistic concurrency", () => {
   it("lets exactly one of two concurrent writers win; the loser gets a typed conflict", async () => {
-    const { db, rows, versionRows } = createFakeDb(seedRow(1));
+    const { db, rows, versionRows, catalogVersion } = createFakeDb(seedRow(1));
     const store = new PrismaResourceStore(db);
 
     const attempts = await Promise.allSettled([
@@ -145,10 +159,12 @@ describe("PrismaResourceStore optimistic concurrency", () => {
     expect(rows.get("resource_1")!.version).toBe(2);
     expect(rows.get("resource_1")!.name).toBe(winner.name);
     expect(versionRows.map((entry) => entry.version)).toEqual([1, 2]);
+    // Only the winner's committed change advanced the catalog version.
+    expect(catalogVersion.value).toBe(1);
   });
 
   it("rejects a stale write with a typed conflict and leaves the row untouched", async () => {
-    const { db, rows } = createFakeDb(seedRow(2));
+    const { db, rows, catalogVersion } = createFakeDb(seedRow(2));
     const store = new PrismaResourceStore(db);
 
     await expect(
@@ -160,6 +176,8 @@ describe("PrismaResourceStore optimistic concurrency", () => {
     });
     expect(rows.get("resource_1")!.name).toBe("Paid Weather API");
     expect(rows.get("resource_1")!.version).toBe(2);
+    // A failed transaction does not advance the catalog version.
+    expect(catalogVersion.value).toBe(0);
   });
 
   it("rejects a mutation with no version precondition", async () => {

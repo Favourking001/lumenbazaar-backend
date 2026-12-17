@@ -26,6 +26,7 @@ import {
 } from "@lumenbazaar/stellar-payments";
 
 import { type AuditLogService } from "./audit.js";
+import { InMemoryCatalogVersion } from "./discoveryCache.js";
 import { type SellerService } from "./sellers.js";
 
 const jsonObjectSchema = z.record(z.string(), z.unknown());
@@ -112,14 +113,17 @@ export type ResourceStore = {
     deletedBy: string,
     options: ResourceMutationOptions
   ) => Promise<Resource>;
-  restoreResource: (
-    resourceId: string,
-    options: ResourceMutationOptions
-  ) => Promise<Resource>;
-  listExpiredResources: (
-    limit: number
-  ) => Promise<Array<{ id: string; restoreDeadline: Date }>>;
+  restoreResource: (resourceId: string, options: ResourceMutationOptions) => Promise<Resource>;
+  listExpiredResources: (limit: number) => Promise<Array<{ id: string; restoreDeadline: Date }>>;
   purgeResource: (resourceId: string) => Promise<void>;
+  /**
+   * Monotonic catalog version for versioned discovery cache keys. It
+   * advances exactly once per committed searchable change (resource
+   * create/update/rollback/soft-delete/restore/purge and seller status
+   * changes), inside the same transaction where the store has one, so a
+   * failed mutation never advances it.
+   */
+  getCatalogVersion: () => Promise<number>;
 };
 
 export type ResourceFingerprintService = {
@@ -144,6 +148,14 @@ export type ResourceChangeQueue = {
 };
 
 export class InMemoryResourceStore implements ResourceStore {
+  constructor(
+    private readonly catalogVersion: InMemoryCatalogVersion = new InMemoryCatalogVersion()
+  ) {}
+
+  async getCatalogVersion() {
+    return this.catalogVersion.getCatalogVersion();
+  }
+
   private readonly resources = new Map<string, Resource>();
   private readonly versions = new Map<string, ResourceVersion[]>();
   private readonly schemas = new Map<string, ResourceSchema[]>();
@@ -175,6 +187,7 @@ export class InMemoryResourceStore implements ResourceStore {
     };
 
     this.resources.set(resource.id, resource);
+    this.catalogVersion.advance();
     await this.createVersion(resource, resourceToMetadata(resource));
     await this.createSchema(resource);
     await this.createPaymentRequirement(resource);
@@ -225,6 +238,7 @@ export class InMemoryResourceStore implements ResourceStore {
     };
 
     this.resources.set(resourceId, updated);
+    this.catalogVersion.advance();
     await this.createVersion(updated, resourceToMetadata(updated));
 
     return updated;
@@ -320,6 +334,7 @@ export class InMemoryResourceStore implements ResourceStore {
       updatedAt: new Date().toISOString()
     };
     this.resources.set(resourceId, updated);
+    this.catalogVersion.advance();
     const version = await this.createVersion(updated, metadata);
     return { resource: updated, version };
   }
@@ -382,6 +397,7 @@ export class InMemoryResourceStore implements ResourceStore {
     };
 
     this.resources.set(resourceId, deleted);
+    this.catalogVersion.advance();
     return deleted;
   }
 
@@ -410,6 +426,7 @@ export class InMemoryResourceStore implements ResourceStore {
     };
 
     this.resources.set(resourceId, restored);
+    this.catalogVersion.advance();
     return restored;
   }
 
@@ -463,7 +480,9 @@ export class InMemoryResourceStore implements ResourceStore {
     };
 
     this.resources.set(resourceId, tombstoned);
+    this.catalogVersion.advance();
   }
+}
 
 export class ResourceService {
   constructor(

@@ -37,6 +37,12 @@ import {
   type ResourceIndexingQueue
 } from "./cataloging.js";
 import {
+  InMemoryCatalogVersion,
+  InMemoryDiscoveryCacheStore,
+  RedisDiscoveryCacheStore,
+  type DiscoveryCacheStore
+} from "./discoveryCache.js";
+import {
   InMemoryResourceStore,
   resourceMatchesFilters,
   resourceToMetadata,
@@ -113,20 +119,41 @@ export class PrismaSellerStore implements SellerStore {
   }
 
   async setSellerStatus(sellerId: string, status: SellerStatus, reason?: string) {
-    return mapSeller(
-      await this.db.seller.update({
-        where: { id: sellerId },
-        data:
-          status === "suspended"
-            ? { status, suspendedAt: new Date(), suspensionReason: reason ?? null }
-            : { status, suspendedAt: null, suspensionReason: null }
-      })
-    );
+    // Suspension/reinstatement changes what discovery may return, so the
+    // catalog version advances in the same transaction: a failed status
+    // change cannot invalidate (or fail to invalidate) discovery entries.
+    return this.db.$transaction(async (tx) => {
+      const seller = mapSeller(
+        await tx.seller.update({
+          where: { id: sellerId },
+          data:
+            status === "suspended"
+              ? { status, suspendedAt: new Date(), suspensionReason: reason ?? null }
+              : { status, suspendedAt: null, suspensionReason: null }
+        })
+      );
+      await advanceCatalogVersion(tx);
+      return seller;
+    });
   }
 }
 
 export class PrismaResourceStore implements ResourceStore {
   constructor(private readonly db: PrismaClient) {}
+
+  async getCatalogVersion() {
+    const row = await this.db.catalogVersion.findUnique({ where: { id: catalogVersionRowId } });
+    if (row === null) {
+      // Row is seeded by migration; before the first searchable change the
+      // version is 0 and the first advance creates the row at 1.
+      return 0;
+    }
+    const version = Number(row.version);
+    if (!Number.isSafeInteger(version) || version < 0) {
+      throw new Error("Stored catalog version is not a safe non-negative integer.");
+    }
+    return version;
+  }
 
   async createResource(input: CreateResourceInput) {
     return this.db.$transaction(async (tx) => {
@@ -136,6 +163,7 @@ export class PrismaResourceStore implements ResourceStore {
       });
       await tx.resourceSchema.create({ data: resourceSchemaData(resource) });
       await tx.paymentRequirement.create({ data: paymentRequirementData(resource) });
+      await advanceCatalogVersion(tx);
       return resource;
     });
   }
@@ -199,6 +227,7 @@ export class PrismaResourceStore implements ResourceStore {
         actorType: "system",
         reason: "resource.update"
       });
+      await advanceCatalogVersion(tx);
       return resource;
     });
   }
@@ -318,6 +347,7 @@ export class PrismaResourceStore implements ResourceStore {
         actorType: "system",
         reason: "resource.rollback"
       });
+      await advanceCatalogVersion(tx);
       return { resource, version };
     });
   }
@@ -378,6 +408,7 @@ export class PrismaResourceStore implements ResourceStore {
       const resource = mapResource(
         await tx.resource.findUniqueOrThrow({ where: { id: resourceId } })
       );
+      await advanceCatalogVersion(tx);
       return resource;
     });
   }
@@ -440,6 +471,7 @@ export class PrismaResourceStore implements ResourceStore {
       const resource = mapResource(
         await tx.resource.findUniqueOrThrow({ where: { id: resourceId } })
       );
+      await advanceCatalogVersion(tx);
       return resource;
     });
   }
@@ -494,6 +526,7 @@ export class PrismaResourceStore implements ResourceStore {
         where: { resourceId },
         data: { stale: true }
       });
+      await advanceCatalogVersion(tx);
     });
   }
 }
@@ -640,13 +673,18 @@ export function createCatalogPersistence(config: AppConfig) {
     config.nodeEnv !== "production" ||
     config.lumenEnv === "local"
   ) {
+    // Resource and seller stores share one catalog version so a seller
+    // suspension invalidates discovery entries exactly like a resource
+    // mutation does.
+    const catalogVersion = new InMemoryCatalogVersion();
     return {
-      sellerStore: new InMemorySellerStore() as SellerStore,
+      sellerStore: new InMemorySellerStore(catalogVersion) as SellerStore,
       sellerApiKeyStore: new InMemorySellerApiKeyStore() as SellerApiKeyStore,
-      resourceStore: new InMemoryResourceStore() as ResourceStore,
+      resourceStore: new InMemoryResourceStore(catalogVersion) as ResourceStore,
       eventStore: new InMemoryCatalogEventStore() as CatalogEventStore,
       searchDocumentStore: new InMemorySearchDocumentStore() as SearchDocumentStore,
       indexingQueue: new InMemoryResourceIndexingQueue() as ResourceIndexingQueue,
+      discoveryCacheStore: new InMemoryDiscoveryCacheStore() as DiscoveryCacheStore,
       close: async () => undefined
     };
   }
@@ -654,6 +692,14 @@ export function createCatalogPersistence(config: AppConfig) {
   const db = new PrismaClient({ datasources: { db: { url: config.databaseUrl } } });
   const redis = new Redis(config.redisUrl, { maxRetriesPerRequest: null });
   const queue = new Queue<ResourceIndexingJob>("resource-indexing", { connection: redis });
+  // Separate fail-fast client for the discovery cache: unlike the BullMQ
+  // connection it must never queue commands while Redis is down, so a cache
+  // read degrades to a miss instead of blocking discovery.
+  const discoveryCacheRedis = new Redis(config.redisUrl, {
+    lazyConnect: true,
+    enableOfflineQueue: false,
+    maxRetriesPerRequest: 1
+  });
   return {
     sellerStore: new PrismaSellerStore(db) as SellerStore,
     sellerApiKeyStore: new PrismaSellerApiKeyStore(db) as SellerApiKeyStore,
@@ -661,9 +707,15 @@ export function createCatalogPersistence(config: AppConfig) {
     eventStore: new PrismaCatalogEventStore(db) as CatalogEventStore,
     searchDocumentStore: new PrismaSearchDocumentStore(db) as SearchDocumentStore,
     indexingQueue: new BullMqResourceIndexingQueue(queue) as ResourceIndexingQueue,
+    discoveryCacheStore: new RedisDiscoveryCacheStore(discoveryCacheRedis) as DiscoveryCacheStore,
     close: async () => {
       await queue.close();
       await redis.quit();
+      if (discoveryCacheRedis.status === "wait" || discoveryCacheRedis.status === "end") {
+        discoveryCacheRedis.disconnect();
+      } else {
+        await discoveryCacheRedis.quit();
+      }
       await db.$disconnect();
     }
   };
@@ -872,4 +924,24 @@ function assertPrismaExpectedVersion(
 
 function isUniqueViolation(error: unknown) {
   return error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
+}
+
+const catalogVersionRowId = "catalog";
+
+/**
+ * Advance the monotonic catalog version inside a mutation transaction.
+ * The upsert takes the singleton row lock, so concurrent searchable changes
+ * serialize and each committed transaction leaves a strictly greater
+ * version; a rolled-back transaction leaves the version untouched. This is
+ * the last write in each mutation transaction, keeping lock ordering
+ * (resource/seller row, then catalog version row) consistent.
+ */
+async function advanceCatalogVersion(tx: Prisma.TransactionClient): Promise<void> {
+  await tx.$executeRaw`
+    INSERT INTO "CatalogVersion" ("id", "version", "updatedAt")
+    VALUES (${catalogVersionRowId}, 1, CURRENT_TIMESTAMP)
+    ON CONFLICT ("id") DO UPDATE
+      SET "version" = "CatalogVersion"."version" + 1,
+          "updatedAt" = CURRENT_TIMESTAMP
+  `;
 }

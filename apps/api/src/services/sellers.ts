@@ -14,6 +14,7 @@ import {
 import { assertStellarPublicKey } from "@lumenbazaar/stellar-payments";
 
 import { type AuditLogService } from "./audit.js";
+import { InMemoryCatalogVersion } from "./discoveryCache.js";
 
 const domainPattern =
   /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])$/i;
@@ -45,6 +46,10 @@ export type SellerStore = {
 };
 
 export class InMemorySellerStore implements SellerStore {
+  constructor(
+    private readonly catalogVersion: InMemoryCatalogVersion = new InMemoryCatalogVersion()
+  ) {}
+
   private readonly sellers = new Map<string, Seller>();
   private readonly byWallet = new Map<string, string>();
   private readonly domains = new Map<string, SellerDomain>();
@@ -155,6 +160,9 @@ export class InMemorySellerStore implements SellerStore {
     };
 
     this.sellers.set(sellerId, updated);
+    // Suspension/reinstatement changes what discovery may return, so it is
+    // a searchable catalog change and advances the catalog version.
+    this.catalogVersion.advance();
     return updated;
   }
 }
