@@ -8,6 +8,8 @@ import {
   normalizeAssetCode
 } from "@lumenbazaar/shared";
 
+import { validateGetLatestLedgerResponse, validateResponseSize } from "./rpcValidation.js";
+
 export type StellarRpcClientRef = {
   kind: "stellar-rpc";
   network: NetworkId;
@@ -106,10 +108,11 @@ export async function probeRpcEndpoint(rpcUrl: string, timeoutMs = 2_000): Promi
   if (!response.ok) {
     throw new Error(`Stellar RPC returned HTTP ${response.status}.`);
   }
-  const payload = (await response.json()) as { result?: unknown; error?: unknown };
-  if (payload.result === undefined || payload.error !== undefined) {
-    throw new Error("Stellar RPC did not return a latest ledger result.");
-  }
+  const payload = await response.json() as unknown;
+  
+  // Validate response size and schema before processing
+  validateResponseSize(payload);
+  validateGetLatestLedgerResponse(payload);
 }
 
 /**

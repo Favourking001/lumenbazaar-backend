@@ -3,15 +3,20 @@ import { type Job, type Queue, Worker } from "bullmq";
 import {
   disconnectPrismaClient,
   getPrismaClient,
+  sellerSuspensionFromSeller,
   type AppConfig,
   loadConfig,
   redactSensitiveText,
   runWithTraceparent,
   safeIdentifierHash,
-  startTraceSpan
+  startTraceSpan,
+  type SellerStatusResolver,
+  validateJobEnvelope
 } from "@lumenbazaar/shared";
 import { settlementReconciliationJobId } from "@lumenbazaar/stellar-payments";
 import { createBullMqConnection, createBullMqQueue, queueNames, type QueueName } from "./queues.js";
+import { quarantineInvalidJob, handleQuarantineJob } from "./quarantine.js";
+import { createWorkerMetricsService, captureQueueMetrics, type WorkerMetricsService } from "./metrics.js";
 import { handleNetworkHealth, type NetworkHealthJobData } from "./workers/networkHealth.js";
 import { handleOutboxRelay, type OutboxRelayJobData } from "./workers/outboxRelay.js";
 import { handleOutboxCleanup, type OutboxCleanupJobData } from "./workers/outboxCleanup.js";
@@ -34,31 +39,94 @@ import {
   handleStalePaymentCleanup,
   type StalePaymentCleanupJobData
 } from "./workers/stalePaymentCleanup.js";
+import { handleResourcePurge, type ResourcePurgeJobData } from "./workers/resourcePurge.js";
 
 async function traceWorkerJob(
   job: Job<Record<string, unknown>>,
   queueName: QueueName,
-  callback: () => Promise<void>
+  callback: () => Promise<void>,
+  metricsService?: WorkerMetricsService
 ) {
+  const startTimeMs = Date.now();
   const parent = typeof job.data.traceparent === "string" ? job.data.traceparent : undefined;
-  return runWithTraceparent(parent, async () => {
-    const settlementHash = safeIdentifierHash(job.data.settlementId);
-    const receiptHash = safeIdentifierHash(job.data.receiptId);
-    const span = startTraceSpan("worker.job", {
-      "messaging.destination.name": queueName,
-      "messaging.operation": "process",
-      "app.job.name": job.name,
-      ...(settlementHash === undefined ? {} : { "app.settlement.id_hash": settlementHash }),
-      ...(receiptHash === undefined ? {} : { "app.receipt.id_hash": receiptHash })
-    }, 4);
-    return span.run(async () => {
-      try {
-        await callback();
-      } finally {
-        span.end();
-      }
+  let succeeded = false;
+
+  try {
+    return await runWithTraceparent(parent, async () => {
+      const settlementHash = safeIdentifierHash(job.data.settlementId);
+      const receiptHash = safeIdentifierHash(job.data.receiptId);
+      const span = startTraceSpan(
+        "worker.job",
+        {
+          "messaging.destination.name": queueName,
+          "messaging.operation": "process",
+          "app.job.name": job.name,
+          ...(settlementHash === undefined ? {} : { "app.settlement.id_hash": settlementHash }),
+          ...(receiptHash === undefined ? {} : { "app.receipt.id_hash": receiptHash })
+        },
+        4
+      );
+      return span.run(async () => {
+        try {
+          await callback();
+          succeeded = true;
+        } finally {
+          span.end();
+        }
+      });
     });
-  });
+  } finally {
+    // Record processing duration
+    if (metricsService !== undefined) {
+      const durationMs = Date.now() - startTimeMs;
+      metricsService.observeProcessingDuration(
+        queueName,
+        durationMs,
+        succeeded ? "success" : "failed"
+      );
+    }
+  }
+}
+
+/**
+ * Extract and validate payload from job envelope.
+ * Routes invalid payloads to quarantine queue.
+ *
+ * @param job - BullMQ job with envelope
+ * @param queueName - Name of the queue for tracking
+ * @param deadLetterQueue - Dead-letter queue for quarantine
+ * @returns Validated payload or null if validation failed
+ */
+async function validateJobPayload(
+  job: Job<Record<string, unknown>>,
+  queueName: QueueName,
+  deadLetterQueue: Queue
+): Promise<Record<string, unknown> | null> {
+  const result = validateJobEnvelope(job.data);
+
+  if (result.success) {
+    // Validation passed - return the payload from inside the envelope
+    return result.payload.payload as Record<string, unknown>;
+  }
+
+  // Validation failed - send to quarantine
+  const traceparent = job.data.traceparent as string | undefined;
+  await quarantineInvalidJob(
+    deadLetterQueue,
+    String(job.id),
+    queueName,
+    job.name,
+    job.data,
+    result.error,
+    traceparent
+  );
+
+  await job.log(
+    `Job validation failed and sent to quarantine. Reason: ${result.error.reason}. ` +
+      `Message: ${result.error.message}`
+  );
+
+  return null;
 }
 
 export type WorkerJob = {
@@ -66,6 +134,24 @@ export type WorkerJob = {
   name: string;
   queueName: QueueName;
   data: Record<string, unknown>;
+};
+
+/**
+ * Live seller-status resolver for queued-work gates: resource indexing and
+ * search sync skip work for suspended sellers. Settlement confirmation and
+ * receipt finalization are recovery of in-flight payments and are
+ * intentionally not gated here.
+ */
+export const resolveSellerStatusFromDb: SellerStatusResolver = async (sellerId) => {
+  const seller = await getPrismaClient().seller.findUnique({ where: { id: sellerId } });
+  if (seller === null) {
+    return null;
+  }
+  return sellerSuspensionFromSeller({
+    status: seller.status,
+    suspendedAt: seller.suspendedAt,
+    suspensionReason: seller.suspensionReason
+  });
 };
 
 export type WorkerBackend = {
@@ -119,11 +205,27 @@ export class BullMqWorkerBackend implements WorkerBackend {
   private readonly processed: WorkerJob[] = [];
   private readonly settlementQueue: Queue;
   private readonly deadLetterQueue: Queue;
+  private readonly resourceIndexingQueue: Queue;
+  private readonly searchSyncQueue: Queue;
+  private readonly allQueues: Map<QueueName, Queue>;
+  private readonly metricsService: WorkerMetricsService;
+  private metricsInterval: NodeJS.Timer | null = null;
 
   constructor(private readonly config: AppConfig) {
     this.connection = createBullMqConnection(config);
     this.settlementQueue = createBullMqQueue(queueNames.settlementConfirmation, config);
     this.deadLetterQueue = createBullMqQueue(queueNames.deadLetter, config);
+    this.resourceIndexingQueue = createBullMqQueue(queueNames.resourceIndexing, config);
+    this.searchSyncQueue = createBullMqQueue(queueNames.searchSync, config);
+    this.metricsService = createWorkerMetricsService();
+
+    // Map all queues for metrics collection
+    this.allQueues = new Map([
+      [queueNames.settlementConfirmation, this.settlementQueue],
+      [queueNames.deadLetter, this.deadLetterQueue],
+      [queueNames.resourceIndexing, this.resourceIndexingQueue],
+      [queueNames.searchSync, this.searchSyncQueue]
+    ]);
   }
 
   async start() {
@@ -132,9 +234,18 @@ export class BullMqWorkerBackend implements WorkerBackend {
         queueNames.resourceIndexing,
         async (job: Job<Record<string, unknown>>) =>
           traceWorkerJob(job, queueNames.resourceIndexing, async () => {
-            await handleResourceIndexing(job as Job<ResourceIndexingJobData>);
+            const payload = await validateJobPayload(
+              job,
+              queueNames.resourceIndexing,
+              this.deadLetterQueue
+            );
+            if (payload === null) return; // Job was quarantined
+
+            await handleResourceIndexing(job as Job<ResourceIndexingJobData>, {
+              resolveSellerStatus: resolveSellerStatusFromDb
+            });
             this.recordProcessedJob(job, queueNames.resourceIndexing);
-          }),
+          }, this.metricsService),
         {
           connection: this.connection
         }
@@ -146,12 +257,19 @@ export class BullMqWorkerBackend implements WorkerBackend {
       queueNames.settlementConfirmation,
       async (job: Job<Record<string, unknown>>) =>
         traceWorkerJob(job, queueNames.settlementConfirmation, async () => {
+          const payload = await validateJobPayload(
+            job,
+            queueNames.settlementConfirmation,
+            this.deadLetterQueue
+          );
+          if (payload === null) return; // Job was quarantined
+
           await handleSettlementConfirmation(
             job as Job<SettlementConfirmationJobData>,
             this.config
           );
           this.recordProcessedJob(job, queueNames.settlementConfirmation);
-        }),
+        }, this.metricsService),
       {
         connection: this.connection
       }
@@ -169,9 +287,24 @@ export class BullMqWorkerBackend implements WorkerBackend {
         queueNames.searchSync,
         async (job: Job<Record<string, unknown>>) =>
           traceWorkerJob(job, queueNames.searchSync, async () => {
-            await handleSearchSync(job as Job<SearchSyncJobData>);
+            const payload = await validateJobPayload(
+              job,
+              queueNames.searchSync,
+              this.deadLetterQueue
+            );
+            if (payload === null) return; // Job was quarantined
+
+            await handleSearchSync(job as Job<SearchSyncJobData>, {
+              resolveSellerStatus: resolveSellerStatusFromDb,
+              // Drift detection emits idempotent repair jobs and its own
+              // cursor-based continuation jobs through the existing queues.
+              repairQueues: {
+                resourceIndexing: this.resourceIndexingQueue,
+                searchSync: this.searchSyncQueue
+              }
+            });
             this.recordProcessedJob(job, queueNames.searchSync);
-          }),
+          }, this.metricsService),
         {
           connection: this.connection
         }
@@ -184,9 +317,16 @@ export class BullMqWorkerBackend implements WorkerBackend {
         queueNames.networkHealth,
         async (job: Job<Record<string, unknown>>) =>
           traceWorkerJob(job, queueNames.networkHealth, async () => {
+            const payload = await validateJobPayload(
+              job,
+              queueNames.networkHealth,
+              this.deadLetterQueue
+            );
+            if (payload === null) return; // Job was quarantined
+
             await handleNetworkHealth(job as Job<NetworkHealthJobData>);
             this.recordProcessedJob(job, queueNames.networkHealth);
-          }),
+          }, this.metricsService),
         {
           connection: this.connection
         }
@@ -199,9 +339,16 @@ export class BullMqWorkerBackend implements WorkerBackend {
         queueNames.outboxRelay,
         async (job: Job<Record<string, unknown>>) =>
           traceWorkerJob(job, queueNames.outboxRelay, async () => {
+            const payload = await validateJobPayload(
+              job,
+              queueNames.outboxRelay,
+              this.deadLetterQueue
+            );
+            if (payload === null) return; // Job was quarantined
+
             await handleOutboxRelay(job as Job<OutboxRelayJobData>, this.config);
             this.recordProcessedJob(job, queueNames.outboxRelay);
-          }),
+          }, this.metricsService),
         {
           connection: this.connection
         }
@@ -214,9 +361,16 @@ export class BullMqWorkerBackend implements WorkerBackend {
         queueNames.receiptFinalizer,
         async (job: Job<Record<string, unknown>>) =>
           traceWorkerJob(job, queueNames.receiptFinalizer, async () => {
+            const payload = await validateJobPayload(
+              job,
+              queueNames.receiptFinalizer,
+              this.deadLetterQueue
+            );
+            if (payload === null) return; // Job was quarantined
+
             await handleReceiptFinalizer(job as Job<ReceiptFinalizerJobData>);
             this.recordProcessedJob(job, queueNames.receiptFinalizer);
-          }),
+          }, this.metricsService),
         {
           connection: this.connection
         }
@@ -229,9 +383,16 @@ export class BullMqWorkerBackend implements WorkerBackend {
         queueNames.stalePaymentCleanup,
         async (job: Job<Record<string, unknown>>) =>
           traceWorkerJob(job, queueNames.stalePaymentCleanup, async () => {
+            const payload = await validateJobPayload(
+              job,
+              queueNames.stalePaymentCleanup,
+              this.deadLetterQueue
+            );
+            if (payload === null) return; // Job was quarantined
+
             await handleStalePaymentCleanup(job as Job<StalePaymentCleanupJobData>);
             this.recordProcessedJob(job, queueNames.stalePaymentCleanup);
-          }),
+          }, this.metricsService),
         {
           connection: this.connection
         }
@@ -244,9 +405,38 @@ export class BullMqWorkerBackend implements WorkerBackend {
         queueNames.outboxCleanup,
         async (job: Job<Record<string, unknown>>) =>
           traceWorkerJob(job, queueNames.outboxCleanup, async () => {
+            const payload = await validateJobPayload(
+              job,
+              queueNames.outboxCleanup,
+              this.deadLetterQueue
+            );
+            if (payload === null) return; // Job was quarantined
+
             await handleOutboxCleanup(job as Job<OutboxCleanupJobData>, this.config);
             this.recordProcessedJob(job, queueNames.outboxCleanup);
-          }),
+          }, this.metricsService),
+        {
+          connection: this.connection
+        }
+      )
+    );
+
+    // Add resource purge worker
+    this.workers.push(
+      new Worker(
+        queueNames.resourcePurge,
+        async (job: Job<Record<string, unknown>>) =>
+          traceWorkerJob(job, queueNames.resourcePurge, async () => {
+            const payload = await validateJobPayload(
+              job,
+              queueNames.resourcePurge,
+              this.deadLetterQueue
+            );
+            if (payload === null) return; // Job was quarantined
+
+            await handleResourcePurge(job as Job<ResourcePurgeJobData>, this.config);
+            this.recordProcessedJob(job, queueNames.resourcePurge);
+          }, this.metricsService),
         {
           connection: this.connection
         }
@@ -254,12 +444,44 @@ export class BullMqWorkerBackend implements WorkerBackend {
     );
 
     await Promise.all(this.workers.map(async (worker) => worker.waitUntilReady()));
+
+    // Start background metrics collection (every 10 seconds)
+    this.startMetricsCollection();
+
     await this.resumePendingSettlements();
   }
 
+  private startMetricsCollection() {
+    this.metricsInterval = setInterval(() => {
+      void this.collectQueueMetrics();
+    }, 10000); // Collect metrics every 10 seconds
+  }
+
+  private async collectQueueMetrics() {
+    if (this.allQueues.size === 0) {
+      return;
+    }
+
+    // Collect metrics for all tracked queues in parallel
+    await Promise.all(
+      Array.from(this.allQueues.entries()).map(async ([queueName, queue]) => {
+        await captureQueueMetrics(queue, this.metricsService, queueName);
+      })
+    );
+  }
+
   async stop() {
+    if (this.metricsInterval !== null) {
+      clearInterval(this.metricsInterval);
+      this.metricsInterval = null;
+    }
     await Promise.all(this.workers.map((worker) => worker.close()));
-    await Promise.all([this.settlementQueue.close(), this.deadLetterQueue.close()]);
+    await Promise.all([
+      this.settlementQueue.close(),
+      this.deadLetterQueue.close(),
+      this.resourceIndexingQueue.close(),
+      this.searchSyncQueue.close()
+    ]);
     await this.connection.quit();
     await disconnectPrismaClient();
   }
@@ -296,7 +518,8 @@ export class BullMqWorkerBackend implements WorkerBackend {
         sourceJobId: String(job.id),
         sourceQueue: queueNames.settlementConfirmation,
         correlationId: job.data.correlationId,
-        traceparent: (job.data as SettlementConfirmationJobData & { traceparent?: string }).traceparent,
+        traceparent: (job.data as SettlementConfirmationJobData & { traceparent?: string })
+          .traceparent,
         paymentAttemptId: job.data.paymentAttemptId,
         settlementId: job.data.settlementId,
         reason

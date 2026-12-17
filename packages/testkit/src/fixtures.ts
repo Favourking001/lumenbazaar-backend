@@ -25,6 +25,7 @@ export const testSeller = {
   walletAddress: "GDZST3XVCDTUJ76ZAV2HA72KYRTYKYI6YLJVMQ5DNPMJR7BKQW5EBXM",
   domain: "test.example.com",
   domainVerifiedAt: new Date().toISOString(),
+  domainVerificationExpiresAt: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
   createdAt: new Date().toISOString(),
   updatedAt: new Date().toISOString()
 };
@@ -171,6 +172,19 @@ export const testPaymentRequest = {
 export const testPaymentConfigEnv = {
   STELLAR_TESTNET_USDC_CONTRACT_ID: testAssetContractId
 };
+
+/**
+ * Below-ceiling settlement fee quote for fake adapters.
+ * The default fee ceiling is 50,000 stroops; this quote is well under it,
+ * so settlements using fake adapters pass the pre-signing fee ceiling gate.
+ */
+export const testFeeQuote = {
+  feeStroops: 200,
+  resourceFeeStroops: 100,
+  inclusionFeeStroops: 100
+};
+
+export const stubQuoteSettlementFee = async () => testFeeQuote;
 
 export function createTestPaymentRequest(seed = "default") {
   const paymentRequirements = {

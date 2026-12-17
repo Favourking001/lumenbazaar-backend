@@ -1,3 +1,4 @@
+import { assertSellerActiveForOperation, type SellerStatusResolver } from "@lumenbazaar/shared";
 import {
   createBudgetManager,
   createDefaultBudget,
@@ -9,7 +10,8 @@ import {
 } from "@lumenbazaar/buyer-sdk";
 
 import { BackendClient } from "./client.js";
-import { PermissionError } from "./errors.js";
+import { BackendError, PermissionError } from "./errors.js";
+import { isCancellationError, isTimeoutError, tagToolErrorOutcome } from "./metrics.js";
 
 type ExactResourcePaymentRequirements = PaymentRequirements;
 
@@ -17,6 +19,12 @@ export type McpPaymentToolServiceOptions = {
   apiUrl?: string;
   budgetManager?: BudgetManager;
   client?: BackendClient;
+  /**
+   * Optional seller-status resolver. When provided, paid tools are blocked
+   * for resources owned by a suspended seller (paid). Receipt reads stay
+   * allowed.
+   */
+  resolveSellerStatus?: SellerStatusResolver;
 };
 
 export type PreparePaymentInput = {
@@ -37,16 +45,19 @@ export class McpPaymentToolService {
   private readonly apiUrl: string;
   private readonly budgetManager: BudgetManager;
   private readonly client: BackendClient;
+  private readonly resolveSellerStatus: SellerStatusResolver | undefined;
 
   constructor(options: McpPaymentToolServiceOptions = {}) {
     this.client = options.client ?? new BackendClient(options.apiUrl);
     this.apiUrl = options.apiUrl ?? this.client.getBaseUrl();
     this.budgetManager =
       options.budgetManager ?? createBudgetManager(createDefaultBudget("stellar:testnet"));
+    this.resolveSellerStatus = options.resolveSellerStatus;
   }
 
   async preparePayment(input: PreparePaymentInput) {
     const resource = await this.client.getResource(input.resourceId);
+    await this.assertSellerActive(resource);
     const paymentRequirements = paymentTermsFromResource(resource);
 
     this.assertWithinBudget(paymentRequirements);
@@ -61,6 +72,7 @@ export class McpPaymentToolService {
 
   async callPaidResource(input: CallPaidResourceInput) {
     const resource = await this.client.getResource(input.resourceId);
+    await this.assertSellerActive(resource);
     const paymentRequirements = paymentTermsFromResource(resource);
     const registeredUrl = requireString(resource.url, "url");
 
@@ -73,19 +85,24 @@ export class McpPaymentToolService {
 
     this.assertWithinBudget(paymentRequirements);
 
-    const flow = await runPaidResourceFlow({
-      apiUrl: this.apiUrl,
-      budgetManager: this.budgetManager,
-      ...(input.body === undefined ? {} : { body: input.body }),
-      ...(input.headers === undefined ? {} : { headers: input.headers }),
-      ...(input.maxRetries === undefined ? {} : { maxRetries: input.maxRetries }),
-      ...(input.method === undefined ? {} : { method: input.method }),
-      paymentPayload: input.paymentPayload,
-      resourceUrl: registeredUrl,
-      ...(input.retryDelayMs === undefined ? {} : { retryDelayMs: input.retryDelayMs }),
-      ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
-      resourceId: input.resourceId
-    });
+    let flow: Awaited<ReturnType<typeof runPaidResourceFlow>>;
+    try {
+      flow = await runPaidResourceFlow({
+        apiUrl: this.apiUrl,
+        budgetManager: this.budgetManager,
+        ...(input.body === undefined ? {} : { body: input.body }),
+        ...(input.headers === undefined ? {} : { headers: input.headers }),
+        ...(input.maxRetries === undefined ? {} : { maxRetries: input.maxRetries }),
+        ...(input.method === undefined ? {} : { method: input.method }),
+        paymentPayload: input.paymentPayload,
+        resourceUrl: registeredUrl,
+        ...(input.retryDelayMs === undefined ? {} : { retryDelayMs: input.retryDelayMs }),
+        ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+        resourceId: input.resourceId
+      });
+    } catch (error) {
+      throw classifyPaymentFlowError(error);
+    }
 
     return {
       ...flow,
@@ -102,6 +119,17 @@ export class McpPaymentToolService {
       constraint: this.budgetManager.getConstraint(),
       state: this.budgetManager.getState()
     };
+  }
+
+  private async assertSellerActive(resource: Record<string, unknown>): Promise<void> {
+    if (this.resolveSellerStatus === undefined) {
+      return;
+    }
+    const sellerId = resource.sellerId;
+    if (typeof sellerId !== "string" || sellerId.length === 0) {
+      return;
+    }
+    await assertSellerActiveForOperation(this.resolveSellerStatus, sellerId, "paid");
   }
 
   private assertWithinBudget(paymentRequirements: ExactResourcePaymentRequirements) {
@@ -177,7 +205,42 @@ function requireNetwork(value: unknown): "stellar:testnet" | "stellar:pubnet" {
     return value;
   }
 
-  throw new Error("Resource network is not supported by the payment tools");
+  throw tagToolErrorOutcome(
+    new Error("Resource network is not supported by the payment tools"),
+    "payment"
+  );
+}
+
+function classifyPaymentFlowError(error: unknown): unknown {
+  if (isCancellationError(error)) {
+    return tagToolErrorOutcome(error, "cancelled");
+  }
+  if (isTimeoutError(error)) {
+    return tagToolErrorOutcome(error, "timeout");
+  }
+  if (error instanceof BackendError) {
+    return tagToolErrorOutcome(error, "upstream");
+  }
+  if (error instanceof PermissionError) {
+    return tagToolErrorOutcome(error, "payment");
+  }
+  if (error instanceof Error) {
+    if (
+      /\b(402|payment|budget|verify|settle|x402|insufficient|signature|allowance|wallet)\b/iu.test(
+        error.message
+      )
+    ) {
+      return tagToolErrorOutcome(error, "payment");
+    }
+    if (
+      /\b(fetch|network|econnrefused|econnreset|enotfound|status\s*5\d\d|http\s*5\d\d)\b/iu.test(
+        error.message
+      )
+    ) {
+      return tagToolErrorOutcome(error, "upstream");
+    }
+  }
+  return error;
 }
 
 function requireString(value: unknown, field: string): string {

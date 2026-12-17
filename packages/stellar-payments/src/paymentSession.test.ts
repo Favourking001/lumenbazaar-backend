@@ -370,8 +370,255 @@ describe("PaymentSessionService", () => {
     expect(settled.transactionHash).toBe("tx_revert_settle_1");
   });
 
-  describe("PrismaPaymentSessionStore", () => {
-    it("maps database rows with Decimal amounts and Date timestamps correctly", async () => {
+  describe("State Transition Audit History", () => {
+    it("records state transitions when session settles", async () => {
+      const store = new InMemoryPaymentSessionStore();
+      const client: GeneratedUptoSessionClient = {
+        create_session: vi.fn(async () => "contract_session_audit_1"),
+        settle: vi.fn(async () => ({ transactionHash: "tx_audit_1", ledger: 401 }))
+      };
+      const service = new PaymentSessionService(enabledConfig(), {
+        bindings: createGeneratedUptoSessionBindings(() => client),
+        store
+      });
+
+      const session = await service.createSession(sessionRequest());
+      await service.settleSession({
+        sessionId: session.id,
+        amount: "0.75",
+        usageHash
+      });
+
+      const history = await service.getStateTransitionHistory(session.id);
+      expect(history).toHaveLength(2);
+      expect(history[0]).toMatchObject({
+        sessionId: session.id,
+        priorStatus: "open",
+        nextStatus: "settling",
+        actorCategory: "facilitator"
+      });
+      expect(history[1]).toMatchObject({
+        sessionId: session.id,
+        priorStatus: "settling",
+        nextStatus: "settled",
+        actorCategory: "facilitator"
+      });
+    });
+
+    it("redacts sensitive data from state transition metadata", async () => {
+      const store = new InMemoryPaymentSessionStore();
+      const client: GeneratedUptoSessionClient = {
+        create_session: vi.fn(async () => "contract_session_redact_1"),
+        settle: vi.fn(async () => ({ transactionHash: "tx_redact_1", ledger: 402 })
+      );
+      const service = new PaymentSessionService(enabledConfig(), {
+        bindings: createGeneratedUptoSessionBindings(() => client),
+        store
+      });
+
+      const session = await service.createSession(sessionRequest());
+      await service.settleSession({
+        sessionId: session.id,
+        amount: "0.30",
+        usageHash
+      });
+
+      const history = await service.getStateTransitionHistory(session.id);
+      const settledTransition = history.find((t) => t.nextStatus === "settled");
+
+      expect(settledTransition?.metadata).toBeDefined();
+      // usageHash should be redacted
+      expect(settledTransition?.metadata.usageHash).toBe("[REDACTED]");
+      // But other data should be present
+      expect(settledTransition?.metadata.assetCode).toBe("USDC");
+      expect(settledTransition?.metadata.network).toBe("stellar:testnet");
+    });
+
+    it("prevents duplicate state transitions with idempotent retry", async () => {
+      const store = new InMemoryPaymentSessionStore();
+      const client: GeneratedUptoSessionClient = {
+        create_session: vi.fn(async () => "contract_session_idempotent_1"),
+        settle: vi.fn(async () => ({ transactionHash: "tx_idempotent_1", ledger: 403 }))
+      };
+      const service = new PaymentSessionService(enabledConfig(), {
+        bindings: createGeneratedUptoSessionBindings(() => client),
+        store
+      });
+
+      const session = await service.createSession(sessionRequest());
+      
+      // First settle attempt
+      await service.settleSession({
+        sessionId: session.id,
+        amount: "0.50",
+        usageHash
+      });
+
+      const historyAfterFirst = await service.getStateTransitionHistory(session.id);
+      const countAfterFirst = await service.getStateTransitionHistoryCount(session.id);
+
+      // Idempotent retry should not add duplicate transitions
+      const retryResult = await service.settleSession({
+        sessionId: session.id,
+        amount: "0.50",
+        usageHash
+      });
+
+      const historyAfterRetry = await service.getStateTransitionHistory(session.id);
+      const countAfterRetry = await service.getStateTransitionHistoryCount(session.id);
+
+      expect(countAfterRetry).toBe(countAfterFirst);
+      expect(historyAfterRetry.length).toBe(historyAfterFirst.length);
+      expect(retryResult.status).toBe("settled");
+    });
+
+    it("records recovery transition when settlement fails and status reverts", async () => {
+      const store = new InMemoryPaymentSessionStore();
+      const client: GeneratedUptoSessionClient = {
+        create_session: vi.fn(async () => "contract_session_recover_1"),
+        settle: vi.fn(async () => {
+          throw new Error("Contract settlement failed");
+        })
+      };
+      const service = new PaymentSessionService(enabledConfig(), {
+        bindings: createGeneratedUptoSessionBindings(() => client),
+        store
+      });
+
+      const session = await service.createSession(sessionRequest());
+      
+      // Attempt settlement that will fail
+      await expect(
+        service.settleSession({
+          sessionId: session.id,
+          amount: "0.40",
+          usageHash
+        })
+      ).rejects.toThrow();
+
+      const history = await service.getStateTransitionHistory(session.id);
+      
+      // Should have: open -> settling, settling -> open (recovery)
+      expect(history.length).toBeGreaterThanOrEqual(2);
+      
+      const hasRecovery = history.some(
+        (t) => t.priorStatus === "settling" && t.nextStatus === "open"
+      );
+      expect(hasRecovery).toBe(true);
+      
+      const recoveryTransition = history.find(
+        (t) => t.priorStatus === "settling" && t.nextStatus === "open"
+      );
+      expect(recoveryTransition?.actorCategory).toBe("system");
+      expect(recoveryTransition?.metadata.reason).toBe("settlement_failed");
+    });
+
+    it("records reconciliation transitions from on-chain state", async () => {
+      const store = new InMemoryPaymentSessionStore();
+      const service = new PaymentSessionService(enabledConfig(), {
+        bindings: {
+          createSession: async () => ({
+            contractSessionId: "contract_session_reconcile_1",
+            ledger: null,
+            transactionHash: null
+          }),
+          settleSession: async () => ({
+            ledger: 10,
+            transactionHash: "tx_reconcile_1"
+          }),
+          getSessionState: async () => ({
+            status: "settled",
+            ledger: 500,
+            transactionHash: "tx_onchain_reconcile"
+          })
+        },
+        store
+      });
+
+      const session = await service.createSession(sessionRequest());
+      expect(session.status).toBe("open");
+
+      // Reconcile against on-chain state showing settled
+      const reconciled = await service.reconcileSession(session.id);
+      expect(reconciled.status).toBe("settled");
+
+      const history = await service.getStateTransitionHistory(session.id);
+      
+      // Should have recorded the reconciliation transition
+      const reconciliationTransition = history.find(
+        (t) => t.metadata.reason === "reconciliation"
+      );
+      expect(reconciliationTransition).toBeDefined();
+      expect(reconciliationTransition?.actorCategory).toBe("system");
+      expect(reconciliationTransition?.metadata.reconciledState).toBe("settled");
+    });
+
+    it("retrieves pagination of state transition history", async () => {
+      const store = new InMemoryPaymentSessionStore();
+      const client: GeneratedUptoSessionClient = {
+        create_session: vi.fn(async () => "contract_session_paginate_1"),
+        settle: vi.fn(async () => ({ transactionHash: "tx_paginate_1", ledger: 404 }))
+      };
+      const service = new PaymentSessionService(enabledConfig(), {
+        bindings: createGeneratedUptoSessionBindings(() => client),
+        store
+      });
+
+      const session = await service.createSession(sessionRequest());
+      await service.settleSession({
+        sessionId: session.id,
+        amount: "0.60",
+        usageHash
+      });
+
+      const count = await service.getStateTransitionHistoryCount(session.id);
+      expect(count).toBeGreaterThanOrEqual(2);
+
+      // Get first transition only
+      const page1 = await service.getStateTransitionHistory(session.id, {
+        limit: 1,
+        offset: 0
+      });
+      expect(page1).toHaveLength(1);
+      expect(page1[0].nextStatus).toBe("settling");
+
+      // Get remaining transitions
+      const page2 = await service.getStateTransitionHistory(session.id, {
+        limit: 10,
+        offset: 1
+      });
+      expect(page2.length).toBeGreaterThanOrEqual(1);
+      expect(page2[0].nextStatus).toBe("settled");
+    });
+
+    it("stores ISO 8601 timestamps for all transitions", async () => {
+      const store = new InMemoryPaymentSessionStore();
+      const client: GeneratedUptoSessionClient = {
+        create_session: vi.fn(async () => "contract_session_time_1"),
+        settle: vi.fn(async () => ({ transactionHash: "tx_time_1", ledger: 405 }))
+      };
+      const service = new PaymentSessionService(enabledConfig(), {
+        bindings: createGeneratedUptoSessionBindings(() => client),
+        store
+      });
+
+      const session = await service.createSession(sessionRequest());
+      await service.settleSession({
+        sessionId: session.id,
+        amount: "0.20",
+        usageHash
+      });
+
+      const history = await service.getStateTransitionHistory(session.id);
+      
+      history.forEach((transition) => {
+        expect(transition.timestamp).toMatch(
+          /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
+        );
+      });
+    });
+  });
+});
       const now = new Date("2026-10-20T12:00:00.000Z");
       const mockSessionRow = {
         id: "session_mock_1",

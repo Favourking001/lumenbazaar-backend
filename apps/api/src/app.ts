@@ -5,6 +5,7 @@ import Fastify from "fastify";
 
 import {
   type AppConfig,
+  CompiledSchemaCache,
   getReleaseCommit,
   listConfiguredNetworks,
   loadConfig,
@@ -21,10 +22,12 @@ import {
   createPaymentPersistence,
   createRuntimePaymentReconciliation,
   createX402StellarAdapter,
-  type FacilitatorSignerProvider
+  type FacilitatorSignerProvider,
+  type SecretProviderStartupReport
 } from "@lumenbazaar/stellar-payments";
 
 import { registerErrorHandling } from "./http/errors.js";
+import { createRequestContext, runWithRequestContext } from "./http/requestContext.js";
 import { registerRateLimitHook } from "./http/rateLimit.js";
 import { registerSellerApiKeyAuth } from "./http/sellerApiKeyAuth.js";
 import { registerConformanceRoutes } from "./routes/conformance.js";
@@ -54,6 +57,7 @@ import { createRuntimeRateLimitService, type RateLimitService } from "./services
 import {
   createReadinessService,
   createRuntimeReadinessProbes,
+  defaultProbeTimeoutMs,
   type PaymentCapabilities,
   type ReadinessService
 } from "./services/readiness.js";
@@ -62,9 +66,14 @@ import {
   createStaticCapabilityRegistry,
   type CapabilityRegistry
 } from "./services/capabilityRegistry.js";
-import { ResourceService } from "./services/resources.js";
+import {
+  InMemoryModerationAppealStore,
+  ModerationAppealService
+} from "./services/moderationAppeals.js";
+import { InMemoryResourceStore, ResourceService } from "./services/resources.js";
 import { SearchService } from "./services/search.js";
 import { SellerApiKeyService } from "./services/sellerApiKeys.js";
+import { SellerApiKeyUsageService } from "./services/sellerApiKeyUsage.js";
 import { SellerService } from "./services/sellers.js";
 import type { WebhookService } from "./services/webhooks.js";
 import { WebhookEventService } from "./services/webhookEvents.js";
@@ -79,9 +88,11 @@ export type BuildApiAppOptions = {
   receiptService?: ReceiptService;
   sellerService?: SellerService;
   sellerApiKeyService?: SellerApiKeyService;
+  sellerApiKeyUsageService?: SellerApiKeyUsageService;
   webhookService?: WebhookService;
   webhookEventService?: WebhookEventService;
   resourceService?: ResourceService;
+  moderationAppealService?: ModerationAppealService;
   catalogValidationService?: CatalogValidationService;
   catalogService?: CatalogService;
   discoveryService?: DiscoveryService;
@@ -105,6 +116,15 @@ export type BuildApiAppOptions = {
   paymentCapabilities?: PaymentCapabilities;
   readinessService?: ReadinessService;
   signerProvider?: FacilitatorSignerProvider;
+  /**
+   * Startup secret-provider health check report (issue #113), produced in
+   * `main.ts` before the app is built. It is forwarded to the readiness
+   * service so a failed provider check is visible on `/ready`, and it gates
+   * the event-stream signing secret: when the `event_stream_signing` check
+   * failed, authenticated receipt streams are disabled (fail closed) even
+   * though the secret is configured.
+   */
+  secretProviderStartupReport?: SecretProviderStartupReport;
   /**
    * Pre-built capability registry.  Injected by tests that need fine-grained
    * control over which schemes are reported as supported without running real
@@ -146,7 +166,9 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
     createReadinessService(
       config,
       paymentCapabilities,
-      createRuntimeReadinessProbes(config, options.signerProvider)
+      createRuntimeReadinessProbes(config, options.signerProvider),
+      defaultProbeTimeoutMs,
+      options.secretProviderStartupReport
     );
 
   void app.register(cors, {
@@ -156,20 +178,27 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
   registerErrorHandling(app);
 
   const requestSpans = new WeakMap<object, ReturnType<typeof startTraceSpan>>();
+  const requestContexts = new WeakMap<object, ReturnType<typeof createRequestContext>>();
+
   app.addHook("onRequest", (request, reply, done) => {
+    const context = createRequestContext(request);
+    requestContexts.set(request, context);
+
     const incomingTraceparent =
       typeof request.headers.traceparent === "string" ? request.headers.traceparent : undefined;
     runWithTraceparent(incomingTraceparent, () => {
-      const span = startTraceSpan("http.server.request", {
-        "http.request.method": request.method
-      });
-      requestSpans.set(request, span);
-      runWithCorrelationId(request.id, () => {
-        span.run(() => {
-          if (span.traceparent !== undefined) reply.header("traceparent", span.traceparent);
-          reply.header("x-request-id", request.id);
-          reply.header("x-correlation-id", request.id);
-          done();
+      runWithRequestContext(context, () => {
+        const span = startTraceSpan("http.server.request", {
+          "http.request.method": request.method
+        });
+        requestSpans.set(request, span);
+        runWithCorrelationId(request.id, () => {
+          span.run(() => {
+            if (span.traceparent !== undefined) reply.header("traceparent", span.traceparent);
+            reply.header("x-request-id", request.id);
+            reply.header("x-correlation-id", request.id);
+            done();
+          });
         });
       });
     });
@@ -196,6 +225,13 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
   }
   const sellerService =
     options.sellerService ?? new SellerService(catalogPersistence.sellerStore, auditLogService);
+  const metricsService = options.metricsService ?? createMetricsService();
+  // One bounded compiled-schema cache shared by catalog validation and
+  // resource writes, so a schema compiled on either path is reused on both.
+  const schemaCache = new CompiledSchemaCache({
+    ...(config.catalog?.schemaCache ?? {}),
+    onEvent: (event, snapshot) => metricsService.recordSchemaCacheEvent?.(event, snapshot)
+  });
   const resourceService =
     options.resourceService ??
     new ResourceService(
@@ -203,20 +239,50 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
       sellerService,
       catalogPersistence.resourceStore,
       catalogPersistence.indexingQueue,
-      auditLogService
+      auditLogService,
+      undefined,
+      schemaCache
     );
   const sellerApiKeyService =
     options.sellerApiKeyService ??
-    new SellerApiKeyService(catalogPersistence.sellerApiKeyStore, auditLogService);
+    new SellerApiKeyService(
+      catalogPersistence.sellerApiKeyStore,
+      auditLogService,
+      undefined,
+      (sellerId) => sellerService.getSellerStatus(sellerId)
+    );
+  const sellerApiKeyUsageService =
+    options.sellerApiKeyUsageService ??
+    new SellerApiKeyUsageService(catalogPersistence.sellerApiKeyUsageStore, {
+      retentionDays: config.sellerApiKeyUsage.retentionDays,
+      // Key the source fingerprint with the configured signing secret when
+      // present so fingerprints are stable across restarts; otherwise the
+      // service generates an ephemeral per-process secret.
+      ...(config.eventStreams.signingSecret === undefined
+        ? {}
+        : { fingerprintSecret: config.eventStreams.signingSecret })
+    });
+  // Retention cleanup for usage audit records: run once at startup and then
+  // periodically. The timer is unref'd and cleared on close so it never
+  // keeps the process (or a test) alive.
+  const runUsageRetentionCleanup = () => {
+    void sellerApiKeyUsageService.cleanupExpired().catch((error: unknown) => {
+      app.log.warn({ err: error }, "seller API key usage retention cleanup failed");
+    });
+  };
+  runUsageRetentionCleanup();
+  const usageRetentionTimer = setInterval(runUsageRetentionCleanup, 6 * 60 * 60 * 1000);
+  usageRetentionTimer.unref();
+  app.addHook("onClose", async () => clearInterval(usageRetentionTimer));
   registerSellerApiKeyAuth(app, {
     sellerApiKeyService,
+    sellerApiKeyUsageService,
     resolveResourceSeller: async (resourceId) => {
       const resource = await resourceService.getResource(resourceId).catch(() => undefined);
       return resource?.sellerId;
     }
   });
   registerRateLimitHook(app, { rateLimitService });
-  const metricsService = options.metricsService ?? createMetricsService();
   const operationalMetrics = createOperationalMetricsRefresher(config, metricsService);
   app.addHook("onClose", async () => operationalMetrics.close());
   const receiptService =
@@ -259,7 +325,8 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
       store: options.paymentSessionStore ?? paymentPersistence.paymentSessionStore
     });
   const catalogValidationService =
-    options.catalogValidationService ?? new CatalogValidationService(config, sellerService);
+    options.catalogValidationService ??
+    new CatalogValidationService(config, sellerService, { schemaCache });
   const catalogService =
     options.catalogService ??
     new CatalogService(catalogValidationService, resourceService, {
@@ -268,10 +335,17 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
       indexingQueue: catalogPersistence.indexingQueue,
       metrics: metricsService
     });
-  const discoveryService = options.discoveryService ?? new DiscoveryService(resourceService);
+  const discoveryService =
+    options.discoveryService ??
+    new DiscoveryService(resourceService, (sellerId) => sellerService.getSellerStatus(sellerId));
   const searchService =
     options.searchService ??
-    new SearchService(resourceService, metricsService, catalogPersistence.searchDocumentStore);
+    new SearchService(
+      resourceService,
+      metricsService,
+      catalogPersistence.searchDocumentStore,
+      (sellerId) => sellerService.getSellerStatus(sellerId)
+    );
   // ── Capability registry ──────────────────────────────────────────────────────
   // Built asynchronously in onReady so adapter startup checks complete before
   // traffic is accepted. Tests may inject a pre-built registry via options.
@@ -331,9 +405,17 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
       }
     );
 
+  // A failed event-stream signing secret startup check disables authenticated
+  // receipt streams (fail closed) even though the secret is configured.
+  // The failure stays visible on `/ready` via the `secretProviders` check.
+  const eventStreamSigningBlocked =
+    options.secretProviderStartupReport?.blockedCapabilities.includes("event_stream_signing") ??
+    false;
   const streamAccessService =
     options.streamAccessService ??
-    new StreamAccessService({ signingSecret: config.eventStreams.signingSecret });
+    new StreamAccessService({
+      signingSecret: eventStreamSigningBlocked ? undefined : config.eventStreams.signingSecret
+    });
   const receiptStatusStreams =
     options.receiptStatusStreamService ??
     new ReceiptStatusStreamService({
@@ -361,12 +443,45 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
     metrics: metricsService,
     readiness: readinessService,
     receiptStreams: receiptStatusStreams,
-    capabilityRegistry: () => getCapabilityRegistry()
+    capabilityRegistry: () => getCapabilityRegistry(),
+    resolveSellerStatus: (sellerId) => sellerService.getSellerStatus(sellerId),
+    resolveSellerStatusByWallet: async (walletAddress) => {
+      const seller = await sellerService
+        .getStore()
+        .findSellerByWallet(walletAddress)
+        .catch(() => undefined);
+      return seller?.id ?? null;
+    }
   });
-  registerPaymentSessionRoutes(app, { paymentSessionService });
-  registerSellerRoutes(app, { sellerService, sellerApiKeyService });
-  registerWebhookRoutes(app, { webhookService: options.webhookService });
-  registerResourceRoutes(app, { resourceService });
+  registerPaymentSessionRoutes(app, {
+    paymentSessionService,
+    resolveSellerStatus: (sellerId) => sellerService.getSellerStatus(sellerId),
+    resolveResourceSeller: async (resourceId) => {
+      const resource = await resourceService.getResource(resourceId).catch(() => undefined);
+      return resource?.sellerId;
+    }
+  });
+  registerSellerRoutes(app, { sellerService, sellerApiKeyService, sellerApiKeyUsageService });
+  registerWebhookRoutes(app, {
+    ...(options.webhookService === undefined ? {} : { webhookService: options.webhookService }),
+    resolveSellerStatus: (sellerId) => sellerService.getSellerStatus(sellerId)
+  });
+  const moderationAppealService =
+    options.moderationAppealService ??
+    new ModerationAppealService(
+      // When a resource service with an in-memory store is injected (tests),
+      // appeals must act on that same store, not a disconnected one.
+      options.resourceService !== undefined &&
+        resourceService.getStore() instanceof InMemoryResourceStore
+        ? new InMemoryModerationAppealStore(resourceService.getStore() as InMemoryResourceStore)
+        : catalogPersistence.moderationAppealStore,
+      auditLogService
+    );
+  registerResourceRoutes(app, {
+    resourceService,
+    moderationAppealService,
+    reviewerToken: config.moderation.reviewerToken
+  });
   registerDiscoveryRoutes(app, {
     catalogValidationService,
     catalogService,

@@ -16,7 +16,10 @@ describe("loadConfig", () => {
     });
     expect(config.settlement).toEqual({
       maxTransactionFeeStroops: 50_000,
-      inclusionFeeStroops: 100
+      inclusionFeeStroops: 100,
+      feeCeilingStroops: 50_000,
+      feeCeilingOverrideEnabled: false,
+      horizonTraversal: { maxPages: 100, maxRecords: 1000, maxDurationMs: 30_000 }
     });
     expect(config.networks["stellar:testnet"].passphrase).toContain("Test SDF Network");
     expect(config.networks["stellar:testnet"].assets[0]).toMatchObject({
@@ -40,6 +43,57 @@ describe("loadConfig", () => {
         STELLAR_INCLUSION_FEE_STROOPS: "101"
       })
     ).toThrow("must not exceed");
+  });
+
+  it("defaults the fee ceiling to the maximum transaction fee", () => {
+    expect(loadConfig({}).settlement.feeCeilingStroops).toBe(50_000);
+    expect(
+      loadConfig({ STELLAR_MAX_TRANSACTION_FEE_STROOPS: "80000" }).settlement.feeCeilingStroops
+    ).toBe(80_000);
+  });
+
+  it("accepts an explicit fee ceiling below the maximum transaction fee", () => {
+    const config = loadConfig({ STELLAR_FEE_CEILING_STROOPS: "10000" });
+
+    expect(config.settlement.feeCeilingStroops).toBe(10_000);
+    expect(config.settlement.maxTransactionFeeStroops).toBe(50_000);
+  });
+
+  it("rejects a fee ceiling below the inclusion fee or above the maximum transaction fee", () => {
+    expect(() =>
+      loadConfig({
+        STELLAR_INCLUSION_FEE_STROOPS: "101",
+        STELLAR_FEE_CEILING_STROOPS: "100"
+      })
+    ).toThrow("must not be below");
+    expect(() => loadConfig({ STELLAR_FEE_CEILING_STROOPS: "50001" })).toThrow("must not exceed");
+  });
+
+  it("denies fee ceiling overrides by default and enables them explicitly", () => {
+    expect(loadConfig({}).settlement.feeCeilingOverrideEnabled).toBe(false);
+    expect(
+      loadConfig({ STELLAR_FEE_CEILING_OVERRIDE_ENABLED: "true" }).settlement
+        .feeCeilingOverrideEnabled
+    ).toBe(true);
+    expect(
+      loadConfig({ STELLAR_FEE_CEILING_OVERRIDE_ENABLED: "1" }).settlement.feeCeilingOverrideEnabled
+    ).toBe(true);
+  });
+
+  it("defaults Horizon traversal budgets and accepts explicit overrides", () => {
+    expect(loadConfig({}).settlement.horizonTraversal).toEqual({
+      maxPages: 100,
+      maxRecords: 1000,
+      maxDurationMs: 30_000
+    });
+    expect(
+      loadConfig({
+        HORIZON_TRAVERSAL_MAX_PAGES: "5",
+        HORIZON_TRAVERSAL_MAX_RECORDS: "50",
+        HORIZON_TRAVERSAL_MAX_DURATION_MS: "5000"
+      }).settlement.horizonTraversal
+    ).toEqual({ maxPages: 5, maxRecords: 50, maxDurationMs: 5000 });
+    expect(() => loadConfig({ HORIZON_TRAVERSAL_MAX_PAGES: "0" })).toThrow(ZodError);
   });
 
   it("fails closed for mainnet without an explicit pubnet USDC issuer", () => {
@@ -154,16 +208,18 @@ describe("loadConfig", () => {
       loadConfig({
         FACILITATOR_SIGNER_PROVIDER: "cloud-kms",
         FACILITATOR_SIGNER_NETWORK: "stellar:pubnet",
-        FACILITATOR_SIGNER_KMS_KEY_ID: "projects/test/locations/global/keyRings/ring/cryptoKeys/key",
-        FACILITATOR_SIGNER_KMS_PUBLIC_KEY: "GCYEX7MPJL64ZJ7ABZSPRC7YEBSI7OMC62FFEVFHCZFREBOYJPQDUCYJ"
+        FACILITATOR_SIGNER_KMS_KEY_ID:
+          "projects/test/locations/global/keyRings/ring/cryptoKeys/key",
+        FACILITATOR_SIGNER_KMS_PUBLIC_KEY:
+          "GCYEX7MPJL64ZJ7ABZSPRC7YEBSI7OMC62FFEVFHCZFREBOYJPQDUCYJ"
       } as never)
     ).toThrow("FACILITATOR_SIGNER_NETWORK must match the active Stellar network");
   });
 
   it("rejects an unknown signer provider", () => {
-    expect(() =>
-      loadConfig({ FACILITATOR_SIGNER_PROVIDER: "unknown-provider" } as never)
-    ).toThrow(ZodError);
+    expect(() => loadConfig({ FACILITATOR_SIGNER_PROVIDER: "unknown-provider" } as never)).toThrow(
+      ZodError
+    );
   });
 
   it("does not fall back to environment signing when cloud KMS is configured", () => {
@@ -319,5 +375,26 @@ describe("loadConfig", () => {
     expect(pubnetAsset.code).toBe("USDC");
     expect(pubnetAsset.kind).toBe("usdc");
     expect(pubnetAsset.isTestOnly).toBe(false);
+  });
+
+  it("bounds the compiled-schema cache by default and from the environment", () => {
+    expect(loadConfig({}).catalog.schemaCache).toEqual({
+      maxEntries: 256,
+      maxBytes: 4 * 1024 * 1024,
+      ttlMs: 5 * 60 * 1000
+    });
+    expect(
+      loadConfig({
+        SCHEMA_CACHE_MAX_ENTRIES: "16",
+        SCHEMA_CACHE_MAX_BYTES: "65536",
+        SCHEMA_CACHE_TTL_MS: "1000"
+      }).catalog.schemaCache
+    ).toEqual({ maxEntries: 16, maxBytes: 65_536, ttlMs: 1_000 });
+    // Hard ceilings keep a misconfiguration from unbounding process memory.
+    expect(() => loadConfig({ SCHEMA_CACHE_MAX_ENTRIES: "10001" })).toThrow(ZodError);
+    expect(() => loadConfig({ SCHEMA_CACHE_MAX_BYTES: String(64 * 1024 * 1024 + 1) })).toThrow(
+      ZodError
+    );
+    expect(() => loadConfig({ SCHEMA_CACHE_TTL_MS: "0" })).toThrow(ZodError);
   });
 });

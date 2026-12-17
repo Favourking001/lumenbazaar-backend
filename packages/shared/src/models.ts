@@ -1,4 +1,5 @@
 import { type NetworkId } from "./networks.js";
+import { type SellerStatus } from "./sellerSuspension.js";
 
 export type JsonValue =
   | string
@@ -15,7 +16,14 @@ export type JsonObject = {
 };
 
 export type ResourceType = "http" | "mcp";
-export type ResourceStatus = "draft" | "active" | "inactive";
+/**
+ * Resource lifecycle status. `quarantined` is a moderation state: only a
+ * reviewer can set it, the resource is unavailable (excluded from discovery
+ * and search, which list `active` resources only), and only an accepted
+ * moderation appeal returns it to the status it held before quarantine.
+ * Sellers can never set or clear `quarantined` themselves.
+ */
+export type ResourceStatus = "draft" | "active" | "inactive" | "quarantined";
 export type PaymentScheme = "exact" | "upto";
 export type PaymentStatus =
   | "received"
@@ -43,7 +51,14 @@ export type Seller = {
   displayName: string;
   walletAddress: string;
   domain: string;
+  /** When the current domain ownership evidence was issued; null if never verified. */
   domainVerifiedAt: string | null;
+  /** When the current domain ownership evidence expires; null if never verified. */
+  domainVerificationExpiresAt: string | null;
+  /** Seller lifecycle status: `active` or `suspended`. Suspended sellers cannot perform write or paid-resource operations. */
+  status: SellerStatus;
+  suspendedAt: string | null;
+  suspensionReason: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -54,7 +69,14 @@ export type SellerDomain = {
   domain: string;
   verificationMethod: "well-known" | "dns";
   challengeToken: string;
+  /** When the current renewal/verification challenge was issued (rotated). */
+  challengeIssuedAt: string;
+  /** When the current ownership evidence was issued; null if never verified. */
   verifiedAt: string | null;
+  /** When the current ownership evidence expires; null if never verified. */
+  verificationExpiresAt: string | null;
+  /** When an outstanding renewal challenge was issued for a verified domain. */
+  renewalPendingAt: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -80,6 +102,7 @@ export type ResourceSchema = {
 };
 
 export type Resource = {
+  displayUrl?: string | null | undefined;
   id: string;
   sellerId: string;
   type: ResourceType;
@@ -96,8 +119,24 @@ export type Resource = {
   outputSchema: JsonObject;
   extensions: JsonObject;
   status: ResourceStatus;
+  /** Optimistic-concurrency version. Starts at 1 and increments on every update. */
+  version: number;
   createdAt: string;
   updatedAt: string;
+  /** When the resource was soft-deleted (NULL if not deleted). */
+  deletedAt?: string | null;
+  /** Seller ID that performed the soft-delete. */
+  deletedBy?: string | null;
+  /** Deadline after which the resource can no longer be restored. */
+  restoreDeadline?: string | null;
+  /** When the resource was permanently purged (NULL if not purged). */
+  purgedAt?: string | null;
+  /** When a reviewer quarantined the resource (NULL if not quarantined). */
+  quarantinedAt?: string | null;
+  /** Reason code recorded when the resource was quarantined. */
+  quarantineReasonCode?: string | null;
+  /** Status to restore if a moderation appeal is accepted. */
+  statusBeforeQuarantine?: string | null;
 };
 
 export type ResourceVersion = {
@@ -127,6 +166,10 @@ export type SearchDocument = {
   ranking: JsonObject;
   indexedAt: string | null;
   stale: boolean;
+  /** Source catalog revision that produced this index (e.g., resource versionId or hash) */
+  sourceRevision: string | null;
+  /** Server timestamp when the index was completed (used for staleness checks) */
+  completionTime: string | null;
   createdAt: string;
   updatedAt: string;
 };

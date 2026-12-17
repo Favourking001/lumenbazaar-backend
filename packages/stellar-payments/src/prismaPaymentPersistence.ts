@@ -7,6 +7,7 @@ import {
   getCorrelationId,
   LumenError,
   isSupportedNetwork,
+  runTransactionWithRetry,
   writeOutboxEvent,
   type ErrorCode,
   type PaymentAttempt,
@@ -204,7 +205,10 @@ export class PrismaPaymentStatePersistence implements PaymentStatePersistence {
 
   async recordConfirmed(input: ConfirmedPaymentStateInput) {
     try {
-      const result = await this.client.$transaction(async (tx) => {
+      const result = await runTransactionWithRetry(
+        this.client,
+        { operation: "payment.record_confirmed", idempotencyKey: input.attempt.idempotencyKey },
+        async (tx) => {
         const settlement = mapSettlement(
           await tx.settlement.create({
             data: settlementData({
@@ -277,7 +281,10 @@ export class PrismaPaymentStatePersistence implements PaymentStatePersistence {
 
   async recordFailed(input: FailedPaymentStateInput) {
     try {
-      return await this.client.$transaction(async (tx) => {
+      return await runTransactionWithRetry(
+        this.client,
+        { operation: "payment.record_failed", idempotencyKey: input.attempt.idempotencyKey },
+        async (tx) => {
         const settlement = mapSettlement(
           await tx.settlement.create({
             data: settlementData({

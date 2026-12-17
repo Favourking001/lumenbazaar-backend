@@ -24,6 +24,11 @@ import {
   type UptoSessionContractBindings
 } from "./uptoContractBindings.js";
 import { type PaymentAuditLogger } from "./verification.js";
+import {
+  InMemoryStateTransitionAuditStore,
+  PaymentStateTransitionAudit,
+  type StateTransitionAuditStore
+} from "./paymentStateTransitionAudit.js";
 
 const assetSchema = z.object({
   code: z.string().min(1).max(12),
@@ -120,6 +125,7 @@ export type PaymentSessionServiceOptions = {
   auditLogService?: PaymentAuditLogger;
   bindings?: UptoSessionContractBindings;
   store?: PaymentSessionStore;
+  stateTransitionAuditStore?: StateTransitionAuditStore;
 };
 
 export class InMemoryPaymentSessionStore implements PaymentSessionStore {
@@ -221,6 +227,7 @@ export class PaymentSessionService {
   private readonly auditLogService: PaymentAuditLogger | undefined;
   private readonly bindings: UptoSessionContractBindings;
   private readonly store: PaymentSessionStore;
+  private readonly stateTransitionAudit: PaymentStateTransitionAudit;
 
   constructor(
     private readonly config: AppConfig,
@@ -240,6 +247,9 @@ export class PaymentSessionService {
 
     this.bindings = options.bindings ?? createLocalUptoSessionContractBindings();
     this.store = options.store ?? new InMemoryPaymentSessionStore();
+    this.stateTransitionAudit = new PaymentStateTransitionAudit(
+      options.stateTransitionAuditStore ?? new InMemoryStateTransitionAuditStore()
+    );
   }
 
   async createSession(input: unknown) {
@@ -323,6 +333,21 @@ export class PaymentSessionService {
     return settlement;
   }
 
+  async getStateTransitionHistory(
+    sessionIdOrContractSessionId: string,
+    options?: { limit?: number; offset?: number }
+  ) {
+    this.assertFeatureEnabled();
+    const session = await this.getSession(sessionIdOrContractSessionId);
+    return this.stateTransitionAudit.getHistory(session.id, options);
+  }
+
+  async getStateTransitionHistoryCount(sessionIdOrContractSessionId: string) {
+    this.assertFeatureEnabled();
+    const session = await this.getSession(sessionIdOrContractSessionId);
+    return this.stateTransitionAudit.countHistory(session.id);
+  }
+
   async settleSession(input: unknown) {
     this.assertFeatureEnabled();
     const request = normalizeSettleSessionInput(settlePaymentSessionSchema.parse(input));
@@ -355,6 +380,29 @@ export class PaymentSessionService {
     const claimed = await this.store.claimSessionForSettlement(session.id);
     if (claimed === undefined) {
       return this.waitForDurableSettlement(session.id, request);
+    }
+
+    // Record the transition from "open" to "settling"
+    try {
+      await this.stateTransitionAudit.recordValidTransition(
+        session.id,
+        "open",
+        "settling",
+        "facilitator",
+        {
+          amount: request.amount,
+          assetCode: session.assetCode,
+          network: session.network,
+          resourceId: session.resourceId,
+          sellerId: session.sellerId
+        }
+      );
+    } catch (error) {
+      if (error instanceof LumenError && error.code === "REPLAY_DETECTED") {
+        // Duplicate transition is idempotent
+      } else {
+        throw error;
+      }
     }
 
     return this.executeSettlement(session, request);
@@ -393,6 +441,31 @@ export class PaymentSessionService {
         usageHash: request.usageHash
       });
 
+      // Record the transition from "settling" to "settled"
+      try {
+        await this.stateTransitionAudit.recordValidTransition(
+          updatedSession.id,
+          "settling",
+          "settled",
+          "facilitator",
+          {
+            settlementId: settlement.id,
+            transactionHash: contractResult.transactionHash,
+            ledger: contractResult.ledger,
+            assetCode: updatedSession.assetCode,
+            network: updatedSession.network,
+            resourceId: updatedSession.resourceId,
+            sellerId: updatedSession.sellerId
+          }
+        );
+      } catch (error) {
+        if (error instanceof LumenError && error.code === "REPLAY_DETECTED") {
+          // Duplicate transition is idempotent
+        } else {
+          throw error;
+        }
+      }
+
       await this.auditLogService?.record({
         action: "payment_session.settle",
         actorId: updatedSession.sellerId,
@@ -414,6 +487,25 @@ export class PaymentSessionService {
       };
     } catch (error) {
       await this.store.updateSession(session.id, { status: "open" }).catch(() => undefined);
+      
+      // Record the recovery transition from "settling" back to "open"
+      try {
+        await this.stateTransitionAudit.recordValidTransition(
+          session.id,
+          "settling",
+          "open",
+          "system",
+          {
+            reason: "settlement_failed",
+            error: error instanceof Error ? error.message : "unknown error",
+            assetCode: session.assetCode,
+            network: session.network
+          }
+        );
+      } catch {
+        // If we can't record the recovery transition, still rethrow the settlement error
+      }
+      
       throw error;
     }
   }
@@ -504,6 +596,32 @@ export class PaymentSessionService {
         spentAmount: session.spentAmount === "0" ? session.capAmount : session.spentAmount
       });
 
+      // Record the reconciliation transition
+      try {
+        const priorStatus = session.status;
+        const nextStatus = "settled";
+        await this.stateTransitionAudit.recordValidTransition(
+          updated.id,
+          priorStatus,
+          nextStatus,
+          "system",
+          {
+            reason: "reconciliation",
+            previousStatus: session.status,
+            reconciledState: "settled",
+            transactionHash: txHash,
+            assetCode: updated.assetCode,
+            network: updated.network
+          }
+        );
+      } catch (error) {
+        if (error instanceof LumenError && error.code === "REPLAY_DETECTED") {
+          // Duplicate transition is idempotent
+        } else {
+          throw error;
+        }
+      }
+
       await this.auditLogService?.record({
         action: "payment_session.reconcile",
         actorId: updated.sellerId,
@@ -524,6 +642,29 @@ export class PaymentSessionService {
       const updated = await this.store.updateSession(session.id, {
         status: "open"
       });
+
+      // Record the reconciliation transition from "settling" back to "open"
+      try {
+        await this.stateTransitionAudit.recordValidTransition(
+          updated.id,
+          "settling",
+          "open",
+          "system",
+          {
+            reason: "reconciliation",
+            previousStatus: "settling",
+            reconciledState: "open",
+            assetCode: updated.assetCode,
+            network: updated.network
+          }
+        );
+      } catch (error) {
+        if (error instanceof LumenError && error.code === "REPLAY_DETECTED") {
+          // Duplicate transition is idempotent
+        } else {
+          throw error;
+        }
+      }
 
       await this.auditLogService?.record({
         action: "payment_session.reconcile",

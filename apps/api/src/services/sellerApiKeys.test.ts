@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { SELLER_API_KEY_ROTATION_OVERLAP_SECONDS } from "@lumenbazaar/shared";
 
+import { AuditLogService, InMemoryAuditLogStore } from "./audit.js";
 import {
   InMemorySellerApiKeyStore,
   SellerApiKeyService,
@@ -179,17 +180,15 @@ describe("SellerApiKeyService", () => {
     await expect(service.revokeKey(sellerId, otherSellerKey.apiKey.id)).rejects.toMatchObject({
       code: "UNAUTHORIZED"
     });
-    await expect(service.rotateKey(sellerId, otherSellerKey.apiKey.id, {})).rejects.toMatchObject(
-      { code: "UNAUTHORIZED" }
-    );
+    await expect(service.rotateKey(sellerId, otherSellerKey.apiKey.id, {})).rejects.toMatchObject({
+      code: "UNAUTHORIZED"
+    });
   });
 
   it("validates key creation input", async () => {
     const { service } = createService();
 
-    await expect(
-      service.createKey(sellerId, { name: "bad", scopes: [] })
-    ).rejects.toThrow();
+    await expect(service.createKey(sellerId, { name: "bad", scopes: [] })).rejects.toThrow();
     await expect(
       service.createKey(sellerId, { name: "bad", scopes: ["admin:*"] })
     ).rejects.toThrow();
@@ -206,6 +205,56 @@ describe("SellerApiKeyService", () => {
         expiresInDays: 10_000
       })
     ).rejects.toThrow();
+  });
+
+  it("rejects rotation into broader or unknown scopes", async () => {
+    const { service } = createService();
+    const issued = await service.createKey(sellerId, {
+      name: "integration",
+      scopes: ["resources:read"]
+    });
+
+    await expect(
+      service.rotateKey(sellerId, issued.apiKey.id, { scopes: ["webhooks:manage"] })
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(
+      service.rotateKey(sellerId, issued.apiKey.id, { scopes: ["admin:*"] })
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+
+    // Narrowing (or keeping) scopes on rotation stays allowed.
+    const rotated = await service.rotateKey(sellerId, issued.apiKey.id, {
+      scopes: ["resources:read"]
+    });
+    expect(rotated.apiKey.scopes).toEqual(["resources:read"]);
+  });
+
+  it("includes granted scopes in redacted lifecycle audit events", async () => {
+    const auditStore = new InMemoryAuditLogStore();
+    const service = new SellerApiKeyService(
+      new InMemorySellerApiKeyStore(),
+      new AuditLogService(auditStore)
+    );
+    const issued = await service.createKey(sellerId, {
+      name: "integration",
+      scopes: ["payments:read", "webhooks:manage"]
+    });
+    const rotated = await service.rotateKey(sellerId, issued.apiKey.id, {});
+    await service.revokeKey(sellerId, rotated.apiKey.id);
+
+    const events = await auditStore.list();
+    const byAction = new Map(events.map((event) => [event.action, event]));
+    expect(byAction.get("seller.api_key.created")?.metadata).toMatchObject({
+      scopes: ["payments:read", "webhooks:manage"]
+    });
+    expect(byAction.get("seller.api_key.rotated")?.metadata).toMatchObject({
+      scopes: ["payments:read", "webhooks:manage"],
+      previousScopes: ["payments:read", "webhooks:manage"]
+    });
+    expect(byAction.get("seller.api_key.revoked")?.metadata).toMatchObject({
+      scopes: ["payments:read", "webhooks:manage"]
+    });
+    expect(JSON.stringify(events)).not.toContain(issued.key);
+    expect(JSON.stringify(events)).not.toContain(rotated.key);
   });
 
   it("generates unique prefixes and hashes per key", () => {

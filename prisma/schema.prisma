@@ -8,26 +8,31 @@ datasource db {
 }
 
 model Seller {
-  id               String           @id @default(cuid())
-  displayName      String
-  walletAddress    String           @unique
-  domain           String
-  domainVerifiedAt DateTime?
-  createdAt        DateTime         @default(now())
-  updatedAt        DateTime         @updatedAt
-  domains          SellerDomain[]
-  resources        Resource[]
-  paymentAttempts  PaymentAttempt[]
-  paymentSessions  PaymentSession[]
-  receipts         Receipt[]
-  catalogEvents    CatalogEvent[]
-  mcpServers       McpServer[]
-  searchDocuments  SearchDocument[]
-  webhookEndpoints WebhookEndpoint[]
-  webhookEvents    WebhookEvent[]
-  apiKeys          SellerApiKey[]
+  id                          String           @id @default(cuid())
+  displayName                 String
+  walletAddress               String           @unique
+  domain                      String
+  domainVerifiedAt            DateTime?
+  domainVerificationExpiresAt DateTime?
+  status                      String           @default("active")
+  suspendedAt                 DateTime?
+  suspensionReason            String?
+  createdAt                   DateTime         @default(now())
+  updatedAt                   DateTime         @updatedAt
+  domains                     SellerDomain[]
+  resources                   Resource[]
+  paymentAttempts             PaymentAttempt[]
+  paymentSessions             PaymentSession[]
+  receipts                    Receipt[]
+  catalogEvents               CatalogEvent[]
+  mcpServers                  McpServer[]
+  searchDocuments             SearchDocument[]
+  webhookEndpoints            WebhookEndpoint[]
+  webhookEvents               WebhookEvent[]
+  apiKeys                     SellerApiKey[]
 
   @@index([domain])
+  @@index([status])
 }
 
 model SellerApiKey {
@@ -45,24 +50,51 @@ model SellerApiKey {
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
   seller       Seller    @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  usage        SellerApiKeyUsage[]
 
   @@index([sellerId, status])
   @@index([keyPrefix])
 }
 
+// One record per request authenticated with a seller API key. Attributable to
+// the key identifier only: no key material, raw IP addresses, tokens, query
+// strings, or request bodies are stored. The caller is represented by a
+// keyed source fingerprint; rows are deleted by retention cleanup.
+model SellerApiKeyUsage {
+  id                String       @id @default(cuid())
+  sellerId          String
+  keyId             String
+  method            String
+  routeTemplate     String
+  outcome           String
+  statusCode        Int
+  sourceFingerprint String
+  createdAt         DateTime     @default(now())
+  seller            Seller       @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  apiKey            SellerApiKey @relation(fields: [keyId], references: [id], onDelete: Cascade)
+
+  @@index([sellerId, createdAt])
+  @@index([sellerId, keyId, createdAt])
+  @@index([createdAt])
+}
+
 model SellerDomain {
-  id                 String    @id @default(cuid())
-  sellerId           String
-  domain             String
-  verificationMethod String
-  challengeToken     String
-  verifiedAt         DateTime?
-  createdAt          DateTime  @default(now())
-  updatedAt          DateTime  @updatedAt
-  seller             Seller    @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  id                    String    @id @default(cuid())
+  sellerId              String
+  domain                String
+  verificationMethod    String
+  challengeToken        String
+  challengeIssuedAt     DateTime  @default(now())
+  verifiedAt            DateTime?
+  verificationExpiresAt DateTime?
+  renewalPendingAt      DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+  seller                Seller    @relation(fields: [sellerId], references: [id], onDelete: Cascade)
 
   @@unique([sellerId, domain])
   @@index([domain])
+  @@index([verificationExpiresAt])
 }
 
 model Resource {
@@ -72,6 +104,7 @@ model Resource {
   name                String
   description         String
   url                 String
+  displayUrl          String?
   routeTemplate       String
   network             String
   payTo               String
@@ -82,8 +115,16 @@ model Resource {
   outputSchema        Json
   extensions          Json
   status              String               @default("active")
+  version             Int                  @default(1)
   createdAt           DateTime             @default(now())
   updatedAt           DateTime             @updatedAt
+  deletedAt           DateTime?
+  deletedBy           String?
+  restoreDeadline     DateTime?
+  purgedAt            DateTime?
+  quarantinedAt       DateTime?
+  quarantineReasonCode String?
+  statusBeforeQuarantine String?
   seller              Seller               @relation(fields: [sellerId], references: [id], onDelete: Restrict)
   versions            ResourceVersion[]
   schemas             ResourceSchema[]
@@ -94,10 +135,16 @@ model Resource {
   catalogEvents       CatalogEvent[]
   mcpTools            McpTool[]
   searchDocument      SearchDocument?
+  fingerprint         ResourceFingerprint?
+  duplicateFlags      ResourceDuplicateFlag[]
+  moderationAppeals   ResourceModerationAppeal[]
 
   @@index([sellerId])
   @@index([network, assetCode])
   @@index([type, status])
+  @@index([deletedAt])
+  @@index([restoreDeadline])
+  @@index([status, restoreDeadline]) // For batched purge queries
 }
 
 model ResourceVersion {
@@ -247,6 +294,7 @@ model PaymentSession {
   resource          Resource?               @relation(fields: [resourceId], references: [id], onDelete: SetNull)
   seller            Seller?                 @relation(fields: [sellerId], references: [id], onDelete: SetNull)
   settlements       UptoSessionSettlement[]
+  stateTransitions  PaymentStateTransitionAudit[]
 
   @@index([network, status])
   @@index([sellerId, status])
@@ -324,20 +372,23 @@ model McpTool {
 }
 
 model SearchDocument {
-  id         String    @id @default(cuid())
-  resourceId String    @unique
-  sellerId   String
-  body       String
-  ranking    Json
-  indexedAt  DateTime?
-  stale      Boolean   @default(true)
-  createdAt  DateTime  @default(now())
-  updatedAt  DateTime  @updatedAt
-  resource   Resource  @relation(fields: [resourceId], references: [id], onDelete: Cascade)
-  seller     Seller    @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  id                String    @id @default(cuid())
+  resourceId        String    @unique
+  sellerId          String
+  body              String
+  ranking           Json
+  indexedAt         DateTime?
+  stale             Boolean   @default(true)
+  sourceRevision    String?   // Source catalog revision that produced this index
+  completionTime    DateTime? // When the index was completed (server time)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  resource          Resource  @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+  seller            Seller    @relation(fields: [sellerId], references: [id], onDelete: Cascade)
 
   @@index([sellerId])
   @@index([stale])
+  @@index([completionTime]) // For staleness queries
 }
 
 model ConformanceRun {
@@ -397,20 +448,27 @@ model RateLimitEvent {
 }
 
 model AuditLog {
-  id            String   @id @default(cuid())
-  correlationId String? @db.VarChar(64)
-  actorType     String
-  actorId       String?
-  action        String
-  targetType    String
-  targetId      String?
-  metadata      Json
-  createdAt     DateTime @default(now())
+  id               String   @id @default(cuid())
+  correlationId    String?  @db.VarChar(64)
+  actorType        String
+  actorId          String?
+  action           String
+  targetType       String
+  targetId         String?
+  metadata         Json
+  sequenceNumber   BigInt   @unique @default(autoincrement())
+  digestVersion    Int      @default(1)
+  recordHash       String   @unique // SHA-256 of canonical record digest
+  chainHash        String   @unique // SHA-256 of (record + predecessor + sequence)
+  predecessorHash  String   // Link to previous chainHash (or "GENESIS")
+  createdAt        DateTime @default(now())
 
   @@index([actorType, actorId])
   @@index([targetType, targetId])
   @@index([action, createdAt])
   @@index([correlationId])
+  @@index([sequenceNumber])
+  @@index([createdAt, sequenceNumber]) // For chain verification queries
 }
 
 model OperatorConfig {
@@ -527,3 +585,122 @@ model ProcessedOutboxEvent {
   @@index([aggregateType, aggregateId, consumerId])
 }
 
+
+model ResourceFingerprint {
+  id        String   @id @default(cuid())
+  resourceId String  @unique
+  version   Int      @default(1)
+  hash      String
+  createdAt DateTime @default(now())
+  resource  Resource @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+
+  @@index([hash, version])
+  @@index([createdAt])
+}
+
+model ResourceDuplicateFlag {
+  id                  String    @id @default(cuid())
+  resourceId          String
+  collidingResourceIds String   // JSON array
+  fingerprintHash     String
+  fingerprintVersion  Int
+  severity            String    @default("high") // high, medium, low
+  status              String    @default("pending") // pending, reviewed, dismissed, resolved
+  reviewedAt          DateTime?
+  reviewedBy          String?
+  resolution          String?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+  resource            Resource  @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+
+  @@index([resourceId])
+  @@index([fingerprintHash])
+  @@index([status, createdAt])
+  @@index([createdAt])
+}
+
+model PrivilegedMutationAudit {
+  createdAt DateTime @default(now())
+  sequence BigInt @id @default(autoincrement())
+  id String @unique
+  actorId String
+  actorType String
+  action String
+  targetId String
+  targetType String
+  reason String
+  correlationId String
+  outcome String
+  previousHash String
+  recordHash String @unique
+}
+
+model PaymentStateTransitionAudit {
+  id                String    @id @default(cuid())
+  sessionId         String
+  correlationId     String    @db.VarChar(64)
+  priorStatus       String
+  nextStatus        String
+  timestamp         DateTime  @default(now())
+  actorCategory     String    // "buyer", "facilitator", "seller", "system"
+  metadata          Json      // Redacted metadata: excludes signatures, credentials
+  createdAt         DateTime  @default(now())
+  session           PaymentSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, priorStatus, nextStatus, timestamp]) // Prevents duplicate transitions
+  @@index([sessionId, createdAt])
+  @@index([correlationId])
+  @@index([priorStatus, nextStatus])
+  @@index([timestamp])
+}
+
+// Moderation appeal lifecycle (issue #149). A seller may appeal a
+// quarantined resource; submitting or withdrawing an appeal never changes
+// the resource status. Only a reviewer decision of "accepted" restores the
+// pre-quarantine status. At most one open (submitted/under_review) appeal
+// per resource is enforced by a partial unique index in the migration,
+// which Prisma cannot express in the schema.
+model ResourceModerationAppeal {
+  id                 String   @id @default(cuid())
+  resourceId         String
+  sellerId           String
+  status             String   @default("submitted") // submitted, under_review, accepted, rejected, withdrawn
+  reasonCode         String
+  statement          String
+  idempotencyKey     String
+  reviewerId         String?
+  decisionReasonCode String?
+  decisionNote       String?
+  decidedAt          DateTime?
+  withdrawnAt        DateTime?
+  version            Int      @default(1)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+  resource           Resource @relation(fields: [resourceId], references: [id], onDelete: Restrict)
+  transitions        ResourceModerationAppealTransition[]
+
+  @@unique([sellerId, idempotencyKey])
+  @@index([resourceId, status])
+  @@index([sellerId, createdAt])
+  @@index([status, createdAt])
+}
+
+// Append-only audit history for appeal transitions. Rows are never updated
+// or deleted: the store exposes no mutators and the migration installs a
+// trigger that rejects UPDATE/DELETE at the database level.
+model ResourceModerationAppealTransition {
+  id             String   @id @default(cuid())
+  appealId       String
+  fromStatus     String?
+  toStatus       String
+  actorType      String   // seller, reviewer
+  actorId        String
+  reasonCode     String
+  note           String?
+  idempotencyKey String?
+  createdAt      DateTime @default(now())
+  appeal         ResourceModerationAppeal @relation(fields: [appealId], references: [id], onDelete: Restrict)
+
+  @@unique([appealId, idempotencyKey])
+  @@index([appealId, createdAt])
+}

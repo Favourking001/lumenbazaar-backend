@@ -1,6 +1,12 @@
 import { type Job } from "bullmq";
 
-import { getPrismaClient, redactSensitiveText } from "@lumenbazaar/shared";
+import {
+  getPrismaClient,
+  redactSensitiveText,
+  shouldSkipSuspendedSellerWork,
+  type SellerStatusResolver
+} from "@lumenbazaar/shared";
+import { type PrismaClient } from "@prisma/client";
 
 export type ResourceIndexingJobData = {
   resourceId: string;
@@ -11,11 +17,21 @@ export type ResourceIndexingJobData = {
  * Resource Indexing Worker
  * Processes resources to build search documents and metadata indexes
  */
-export async function handleResourceIndexing(job: Job<ResourceIndexingJobData>) {
-  const { resourceId, versionId } = job.data;
+export async function handleResourceIndexing(
+  job: Job<ResourceIndexingJobData>,
+  dependencies: {
+    db?: PrismaClient;
+    resolveSellerStatus?: SellerStatusResolver;
+  } = {}
+) {
+  // Jobs arrive wrapped in the versioned envelope; direct calls pass the
+  // payload itself. Accept both so repair jobs enqueued through the queue
+  // helpers are processed identically to direct invocations.
+  const data = ((job.data as { payload?: unknown }).payload ?? job.data) as ResourceIndexingJobData;
+  const { resourceId, versionId } = data;
 
   try {
-    const db = getPrismaClient();
+    const db = dependencies.db ?? getPrismaClient();
 
     // Get the resource
     const resource = await db.resource.findUnique({
@@ -24,6 +40,17 @@ export async function handleResourceIndexing(job: Job<ResourceIndexingJobData>) 
 
     if (!resource) {
       throw new Error(`Resource not found: ${resourceId}`);
+    }
+
+    // Suspended sellers get no new indexed presence: skip the job (complete,
+    // not failed) so it is not retried. The resource is re-indexed after
+    // reinstatement when it is next written.
+    if (dependencies.resolveSellerStatus !== undefined) {
+      const sellerStatus = await dependencies.resolveSellerStatus(resource.sellerId);
+      if (shouldSkipSuspendedSellerWork(sellerStatus)) {
+        job.log(`Resource indexing skipped: seller ${resource.sellerId} is suspended`);
+        return;
+      }
     }
 
     // Build search document
@@ -93,13 +120,13 @@ export async function handleResourceIndexing(job: Job<ResourceIndexingJobData>) 
         status: "failed",
         reason: errorMsg,
         metadata: {
-          versionId: job.data.versionId,
+          versionId: data.versionId,
           error: errorMsg
         }
       };
 
-      if (job.data.resourceId) {
-        failureData.resourceId = job.data.resourceId;
+      if (data.resourceId) {
+        failureData.resourceId = data.resourceId;
       }
 
       await db.catalogEvent.create({
@@ -114,7 +141,7 @@ export async function handleResourceIndexing(job: Job<ResourceIndexingJobData>) 
   }
 }
 
-function buildSearchBody(resource: {
+export function buildSearchBody(resource: {
   name: string;
   description: string;
   type: string;
@@ -140,7 +167,7 @@ function buildSearchBody(resource: {
     .toLowerCase();
 }
 
-function buildRankingFields(resource: {
+export function buildRankingFields(resource: {
   inputSchema: unknown;
   outputSchema: unknown;
   type: string;

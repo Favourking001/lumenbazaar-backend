@@ -109,4 +109,55 @@ describe("CatalogValidationService", () => {
       ])
     );
   });
+
+  it("reuses compiled schemas across validations and never caches invalid ones", async () => {
+    const sellerService = new SellerService();
+    const seller = await sellerService.createSeller({
+      displayName: "Weather Seller",
+      walletAddress: localIssuerPublicKey,
+      domain: "seller.example"
+    });
+    const challenge = await sellerService.verifyDomain(seller.id, {});
+    await sellerService.verifyDomain(seller.id, { evidence: challenge.challenge });
+    const config = loadConfig({});
+    const service = new CatalogValidationService(config, sellerService);
+    // The shared fixture's placeholder issuer is not the configured testnet
+    // asset issuer; use the configured one so payment validation passes.
+    const supported = () => {
+      const input = metadata(seller.id);
+      input.resource.assetIssuer = config.networks["stellar:testnet"].assets[0]?.issuer as string;
+      return input;
+    };
+
+    await service.validate(supported());
+    await service.validate(supported());
+    // Input and output schemas compiled once, then hit on the second pass.
+    expect(service.schemaCacheMetrics()).toMatchObject({ misses: 2, hits: 2, entries: 2 });
+
+    const invalid = await service.validate({
+      ...supported(),
+      resource: {
+        ...supported().resource,
+        inputSchema: { type: "banana" }
+      }
+    });
+    expect(invalid.ok).toBe(false);
+    expect(invalid.errors.map((error) => error.code)).toContain("CATALOG_VALIDATION_FAILED");
+    expect(service.schemaCacheMetrics().entries).toBe(2);
+    expect(service.schemaCacheMetrics().rejections.invalid).toBe(1);
+
+    // A revised schema compiles fresh instead of reusing the stale artifact.
+    const revised = await service.validate({
+      ...supported(),
+      resource: {
+        ...supported().resource,
+        inputSchema: {
+          type: "object",
+          properties: { city: { type: "string" }, units: { type: "string" } }
+        }
+      }
+    });
+    expect(revised.ok).toBe(true);
+    expect(service.schemaCacheMetrics()).toMatchObject({ misses: 3, entries: 3 });
+  });
 });

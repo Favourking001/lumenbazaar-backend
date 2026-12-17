@@ -13,6 +13,15 @@ import { type PaymentStatePersistence } from "./paymentStatePersistence.js";
 import { type PaymentReconciliationScheduler } from "./reconciliation.js";
 import { ReceiptService } from "./receipt.js";
 import { InMemorySettlementStore, type SettlementStore } from "./settlementStore.js";
+import {
+  checkSettlementFeeCeiling,
+  feeCeilingExceededMessage,
+  resolveEffectiveFeeCeiling,
+  type EffectiveFeeCeiling,
+  type FeeCeilingDecision,
+  type FeeCeilingOverride,
+  type SettlementFeeQuote
+} from "./settlementFeeCeiling.js";
 import { type PaymentAuditLogger } from "./verification.js";
 import {
   type X402SettlementResult,
@@ -34,6 +43,25 @@ export type SettlementServiceOptions = {
   receiptService?: ReceiptService;
   statePersistence?: PaymentStatePersistence;
   reconciliationScheduler?: PaymentReconciliationScheduler;
+};
+
+export type SettlementSettleOptions = {
+  /**
+   * Explicit operator override for the fee ceiling, for this settlement
+   * only. Denied unless the deployment enables overrides
+   * (`STELLAR_FEE_CEILING_OVERRIDE_ENABLED`) and the override carries an
+   * operator identity and a reason. See
+   * docs/payments/settlement-fee-ceilings.md.
+   */
+  feeCeilingOverride?: FeeCeilingOverride;
+
+  /**
+   * Abort signal for cancelling the settlement operation.
+   * When the signal is aborted (client disconnect or deadline expires),
+   * the operation exits cleanly. Settlement ambiguity is handed to
+   * reconciliation rather than declared failed.
+   */
+  signal?: AbortSignal;
 };
 
 export type SettlementServiceResult = {
@@ -89,7 +117,15 @@ export class SettlementService {
     this.reconciliationScheduler = options.reconciliationScheduler;
   }
 
-  async settle(input: unknown): Promise<SettlementServiceResult> {
+  async settle(
+    input: unknown,
+    options: SettlementSettleOptions = {}
+  ): Promise<SettlementServiceResult> {
+    // Check for early cancellation before processing
+    if (options.signal?.aborted) {
+      throw options.signal.reason ?? new DOMException("Request cancelled", "AbortError");
+    }
+
     const parsedResult = settlePaymentRequestSchema.safeParse(input);
     if (!parsedResult.success) {
       throw new LumenError("INVALID_PAYMENT_PAYLOAD", "Settlement request is not valid x402 v2.", {
@@ -109,6 +145,12 @@ export class SettlementService {
       this.config
     );
     const paymentHash = computePaymentHash(normalized.paymentPayload);
+    
+    // Check for cancellation before database lookups
+    if (options.signal?.aborted) {
+      throw options.signal.reason ?? new DOMException("Request cancelled", "AbortError");
+    }
+
     const attempt = await this.attemptStore.findPaymentAttemptByHash(paymentHash);
 
     if (attempt === undefined) {
@@ -123,100 +165,144 @@ export class SettlementService {
     if (existingResult !== undefined) {
       return existingResult;
     }
+
+    // Check for cancellation before claiming settlement
+    if (options.signal?.aborted) {
+      throw options.signal.reason ?? new DOMException("Request cancelled", "AbortError");
+    }
+
     const claimedAttempt = await this.attemptStore.claimSettlement(attempt.id);
     if (claimedAttempt === undefined) {
       return this.waitForDurableResult(attempt.id);
     }
 
-    const verification = await this.adapter.verifyExact({
-      paymentPayload: normalized.paymentPayload,
-      paymentRequirements: normalized.paymentRequirements,
-      normalizedRequest: normalized
-    });
-    if (!verification.valid) {
-      await this.attemptStore.updatePaymentAttempt(attempt.id, {
-        status: "failed",
-        failureCode: verification.failureCode ?? "INVALID_SIGNATURE",
-        failureReason:
-          verification.failureReason ?? "Fresh Stellar verification rejected the settlement."
+    // Verification may be cancelled; if so, leave attempt in claimed state
+    // for reconciliation to handle
+    try {
+      const verification = await this.adapter.verifyExact({
+        paymentPayload: normalized.paymentPayload,
+        paymentRequirements: normalized.paymentRequirements,
+        normalizedRequest: normalized,
+        signal: options.signal
       });
-      throw new LumenError(
-        verification.failureCode ?? "INVALID_SIGNATURE",
-        verification.failureReason ?? "Fresh Stellar verification rejected the settlement.",
-        {
-          details: {
-            stage: "simulation",
-            ...(verification.officialContext ?? {})
+      if (!verification.valid) {
+        await this.attemptStore.updatePaymentAttempt(attempt.id, {
+          status: "failed",
+          failureCode: verification.failureCode ?? "INVALID_SIGNATURE",
+          failureReason:
+            verification.failureReason ?? "Fresh Stellar verification rejected the settlement."
+        });
+        throw new LumenError(
+          verification.failureCode ?? "INVALID_SIGNATURE",
+          verification.failureReason ?? "Fresh Stellar verification rejected the settlement.",
+          {
+            details: {
+              stage: "simulation",
+              ...(verification.officialContext ?? {})
+            }
           }
-        }
-      );
-    }
-
-    const adapterResult = await this.settleWithAdapter(normalized);
-    if (
-      adapterResult.status !== "confirmed" ||
-      adapterResult.transactionHash === undefined ||
-      adapterResult.ledger === undefined
-    ) {
-      return this.recordFailedSettlement(attempt, normalized, adapterResult);
-    }
-
-    const settledAt = new Date().toISOString();
-    const settlementInput = {
-      correlationId: attempt.correlationId,
-      paymentAttemptId: attempt.id,
-      transactionHash: adapterResult.transactionHash,
-      ledger: adapterResult.ledger,
-      network: normalized.network,
-      amount: normalized.amount,
-      assetCode: normalized.asset.code,
-      assetIssuer: normalized.asset.issuer,
-      status: "confirmed",
-      reconciliationState: "not_required",
-      settledAt
-    } as const;
-    const persisted =
-      this.statePersistence === undefined
-        ? undefined
-        : await this.statePersistence.recordConfirmed({ attempt, settlement: settlementInput });
-    const settlement =
-      persisted?.settlement ?? (await this.settlementStore.createSettlement(settlementInput));
-    const confirmedAttempt =
-      persisted?.attempt ??
-      (await this.attemptStore.updatePaymentAttempt(attempt.id, { status: "confirmed" }));
-    const receipt =
-      persisted?.receipt ??
-      (await this.receiptService.finalizeSettlementReceipt(confirmedAttempt, settlement));
-
-    await this.auditLogService?.record({
-      action: "payment.settle",
-      actorId: attempt.sellerId,
-      actorType: "facilitator",
-      targetId: settlement.id,
-      targetType: "settlement",
-      metadata: {
-        amount: settlement.amount,
-        assetCode: settlement.assetCode,
-        ledger: settlement.ledger,
-        network: settlement.network,
-        paymentAttemptId: attempt.id,
-        receiptId: receipt.id,
-        resourceId: attempt.resourceId,
-        status: settlement.status,
-        transactionHash: settlement.transactionHash
+        );
       }
-    });
+    } catch (error) {
+      // If verification was cancelled, don't mark as failed; let reconciliation handle it
+      if (error instanceof DOMException && error.name === "AbortError") {
+        throw error;
+      }
+      throw error;
+    }
 
-    return {
-      correlationId: attempt.correlationId,
-      settlementId: settlement.id,
-      receiptId: receipt.id,
-      transactionHash: adapterResult.transactionHash,
-      ledger: adapterResult.ledger,
-      network: normalized.network,
-      status: "confirmed",
-      amount: normalized.amount
-    };
+    // Fee ceiling gate: re-quote the fee from a fresh simulation and compare
+    // it against the configured ceiling immediately before signing. This
+    // runs after the fresh re-verification above and before settleExact,
+    // which is where the facilitator signs. On excess (or when the fee
+    // cannot be established) the payment is recorded as failed and signing
+    // never happens.
+    const feeDecision = await this.enforceFeeCeilingBeforeSigning(attempt, normalized, options);
+
+    // Adapter settlement (signing) may be cancelled; if so, leave attempt in claimed state
+    // for reconciliation to handle
+    try {
+      const adapterResult = await this.settleWithAdapter(normalized, options.signal);
+      if (
+        adapterResult.status !== "confirmed" ||
+        adapterResult.transactionHash === undefined ||
+        adapterResult.ledger === undefined
+      ) {
+        return this.recordFailedSettlement(attempt, normalized, adapterResult);
+      }
+
+      const settledAt = new Date().toISOString();
+      const settlementInput = {
+        correlationId: attempt.correlationId,
+        paymentAttemptId: attempt.id,
+        transactionHash: adapterResult.transactionHash,
+        ledger: adapterResult.ledger,
+        network: normalized.network,
+        amount: normalized.amount,
+        assetCode: normalized.asset.code,
+        assetIssuer: normalized.asset.issuer,
+        status: "confirmed",
+        reconciliationState: "not_required",
+        settledAt
+      } as const;
+      const persisted =
+        this.statePersistence === undefined
+          ? undefined
+          : await this.statePersistence.recordConfirmed({ attempt, settlement: settlementInput });
+      const settlement =
+        persisted?.settlement ?? (await this.settlementStore.createSettlement(settlementInput));
+      const confirmedAttempt =
+        persisted?.attempt ??
+        (await this.attemptStore.updatePaymentAttempt(attempt.id, { status: "confirmed" }));
+      const receipt =
+        persisted?.receipt ??
+        (await this.receiptService.finalizeSettlementReceipt(confirmedAttempt, settlement));
+
+      await this.auditLogService?.record({
+        action: "payment.settle",
+        actorId: attempt.sellerId,
+        actorType: "facilitator",
+        targetId: settlement.id,
+        targetType: "settlement",
+        metadata: {
+          amount: settlement.amount,
+          assetCode: settlement.assetCode,
+          feeCeilingOverridden: feeDecision.overridden,
+          feeCeilingStroops: feeDecision.ceilingStroops,
+          feeStroops: feeDecision.feeStroops,
+          ledger: settlement.ledger,
+          network: settlement.network,
+          paymentAttemptId: attempt.id,
+          receiptId: receipt.id,
+          resourceId: attempt.resourceId,
+          status: settlement.status,
+          transactionHash: settlement.transactionHash,
+          ...(feeDecision.overridden && feeDecision.override !== undefined
+            ? {
+                feeCeilingOverrideOperatorId: feeDecision.override.operatorId,
+                feeCeilingOverrideReason: feeDecision.override.reason
+              }
+            : {})
+        }
+      });
+
+      return {
+        correlationId: attempt.correlationId,
+        settlementId: settlement.id,
+        receiptId: receipt.id,
+        transactionHash: adapterResult.transactionHash,
+        ledger: adapterResult.ledger,
+        network: normalized.network,
+        status: "confirmed",
+        amount: normalized.amount
+      };
+    } catch (error) {
+      // If settlement was cancelled, don't mark as failed; let reconciliation handle it
+      if (error instanceof DOMException && error.name === "AbortError") {
+        throw error;
+      }
+      throw error;
+    }
   }
 
   async getSettlementByTransactionHash(transactionHash: string, network: string) {
@@ -291,8 +377,137 @@ export class SettlementService {
     });
   }
 
+  private async enforceFeeCeilingBeforeSigning(
+    attempt: PaymentAttempt,
+    normalized: NormalizedVerifyPaymentRequest,
+    options: SettlementSettleOptions
+  ): Promise<FeeCeilingDecision> {
+    let ceiling: EffectiveFeeCeiling;
+    try {
+      ceiling = resolveEffectiveFeeCeiling(this.config, options.feeCeilingOverride);
+    } catch (error) {
+      return this.recordFeeGateFailure(attempt, normalized, error);
+    }
+
+    let quote: SettlementFeeQuote;
+    try {
+      const quoteSettlementFee = this.adapter.quoteSettlementFee;
+      if (quoteSettlementFee === undefined) {
+        throw new LumenError(
+          "SETTLEMENT_FAILED",
+          "Settlement adapter cannot quote the settlement fee before signing.",
+          { details: { stage: "fee_ceiling", feeCheck: "quote_unavailable" } }
+        );
+      }
+      quote = await quoteSettlementFee({
+        paymentPayload: normalized.paymentPayload,
+        paymentRequirements: normalized.paymentRequirements,
+        normalizedRequest: normalized
+      });
+    } catch (error) {
+      return this.recordFeeGateFailure(attempt, normalized, error);
+    }
+
+    const decision = checkSettlementFeeCeiling({ quote, ceiling });
+    if (!decision.allowed) {
+      await this.auditFeeCeilingExceeded(attempt, normalized, decision);
+      return this.recordFailedSettlement(attempt, normalized, {
+        adapter: "@x402/stellar",
+        status: "failed",
+        failureCode: "FEE_CEILING_EXCEEDED",
+        failureReason: feeCeilingExceededMessage(decision.feeStroops, decision.ceilingStroops),
+        officialContext: {
+          stage: "fee_ceiling",
+          ceilingStroops: decision.ceilingStroops,
+          feeStroops: decision.feeStroops,
+          feeCeilingOverridden: decision.overridden,
+          ...(decision.overridden && decision.override !== undefined
+            ? { feeCeilingOverrideOperatorId: decision.override.operatorId }
+            : {})
+        }
+      });
+    }
+    return decision;
+  }
+
+  /**
+   * Record a pre-signing fee gate failure as a terminal, reconcilable
+   * failure: the attempt leaves "settling" for "failed" with the cause in
+   * its failure code and reason, and a failed settlement record is created
+   * with no transaction hash (nothing was signed or submitted, so there is
+   * nothing on-chain to reconcile). Used for rejected overrides and for
+   * fees that cannot be quoted; the fee-ceiling-exceeded case has its own
+   * recorder above so its audit event can carry the fee values.
+   */
+  private async recordFeeGateFailure(
+    attempt: PaymentAttempt,
+    normalized: NormalizedVerifyPaymentRequest,
+    error: unknown
+  ): Promise<never> {
+    const failure =
+      error instanceof LumenError
+        ? error
+        : new LumenError(
+            "SETTLEMENT_FAILED",
+            "Settlement fee could not be checked before signing.",
+            { details: { stage: "fee_ceiling", feeCheck: "quote_unavailable" } }
+          );
+    await this.auditLogService?.record({
+      action: "payment.settle.fee_check_failed",
+      actorId: attempt.sellerId,
+      actorType: "facilitator",
+      targetId: attempt.id,
+      targetType: "payment_attempt",
+      metadata: {
+        amount: normalized.amount,
+        assetCode: normalized.asset.code,
+        failureCode: failure.code,
+        network: normalized.network,
+        paymentAttemptId: attempt.id,
+        resourceId: attempt.resourceId
+      }
+    });
+    return this.recordFailedSettlement(attempt, normalized, {
+      adapter: "@x402/stellar",
+      status: "failed",
+      failureCode: failure.code,
+      failureReason: failure.message,
+      officialContext: { stage: "fee_ceiling", ...(failure.details ?? {}) }
+    });
+  }
+
+  private async auditFeeCeilingExceeded(
+    attempt: PaymentAttempt,
+    normalized: NormalizedVerifyPaymentRequest,
+    decision: Extract<FeeCeilingDecision, { allowed: false }>
+  ): Promise<void> {
+    await this.auditLogService?.record({
+      action: "payment.settle.fee_ceiling_exceeded",
+      actorId: attempt.sellerId,
+      actorType: "facilitator",
+      targetId: attempt.id,
+      targetType: "payment_attempt",
+      metadata: {
+        amount: normalized.amount,
+        assetCode: normalized.asset.code,
+        ceilingStroops: decision.ceilingStroops,
+        feeStroops: decision.feeStroops,
+        network: normalized.network,
+        paymentAttemptId: attempt.id,
+        resourceId: attempt.resourceId,
+        ...(decision.overridden && decision.override !== undefined
+          ? {
+              feeCeilingOverrideOperatorId: decision.override.operatorId,
+              feeCeilingOverrideReason: decision.override.reason
+            }
+          : {})
+      }
+    });
+  }
+
   private async settleWithAdapter(
-    normalized: NormalizedVerifyPaymentRequest
+    normalized: NormalizedVerifyPaymentRequest,
+    signal?: AbortSignal
   ): Promise<X402SettlementResult> {
     if (this.adapter.settleExact === undefined) {
       throw new LumenError(
@@ -304,7 +519,8 @@ export class SettlementService {
     return this.adapter.settleExact({
       paymentPayload: normalized.paymentPayload,
       paymentRequirements: normalized.paymentRequirements,
-      normalizedRequest: normalized
+      normalizedRequest: normalized,
+      signal
     });
   }
 

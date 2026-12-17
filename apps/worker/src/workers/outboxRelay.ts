@@ -8,6 +8,7 @@ import {
   markOutboxEventFailed,
   isOutboxEventProcessed,
   recordProcessedOutboxEvent,
+  runTransactionWithRetry,
   type OutboxAggregateType
 } from "@lumenbazaar/shared";
 import { type PrismaClient } from "@prisma/client";
@@ -201,7 +202,7 @@ async function deliverResourceIndexingEvent(
   // Record as processed (idempotency tracking) in transaction
   // This ensures if the process crashes after enqueueing but before committing,
   // the event won't be reprocessed by another relay instance.
-  await db.$transaction(async (tx) => {
+  await runTransactionWithRetry(db, { operation: "outbox.record_processed.resource", idempotencyKey: eventId }, async (tx) => {
     await recordProcessedOutboxEvent(tx, eventId, consumerId, "resource", resourceId, "resource.indexed");
   });
 
@@ -241,7 +242,7 @@ async function deliverSettlementReconciliationEvent(
   // For now, this is a placeholder for the actual integration.
 
   // Record as processed (idempotency tracking) in transaction
-  await db.$transaction(async (tx) => {
+  await runTransactionWithRetry(db, { operation: "outbox.record_processed.settlement", idempotencyKey: eventId }, async (tx) => {
     await recordProcessedOutboxEvent(
       tx,
       eventId,
@@ -290,7 +291,7 @@ async function deliverReceiptFinalizationEvent(
   // Record as processed (idempotency tracking) in transaction
   // Important: This MUST be done in the same transaction as the webhook/notification side effects
   // so that if the process crashes, the idempotency record exists and prevents reprocessing.
-  await db.$transaction(async (tx) => {
+  await runTransactionWithRetry(db, { operation: "outbox.record_processed.receipt", idempotencyKey: eventId }, async (tx) => {
     await recordProcessedOutboxEvent(tx, eventId, consumerId, "receipt", receiptId, "receipt.status_changed");
   });
 
@@ -331,7 +332,7 @@ async function deliverCatalogIndexingEvent(
   // For now, this is a placeholder for the actual integration.
 
   // Record as processed (idempotency tracking) in transaction
-  await db.$transaction(async (tx) => {
+  await runTransactionWithRetry(db, { operation: "outbox.record_processed.catalog", idempotencyKey: eventId }, async (tx) => {
     await recordProcessedOutboxEvent(
       tx,
       eventId,

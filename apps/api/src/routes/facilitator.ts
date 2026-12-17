@@ -1,7 +1,13 @@
 import { type FastifyInstance } from "fastify";
 import { z } from "zod";
 
-import { LumenError, type AppConfig, listConfiguredNetworks } from "@lumenbazaar/shared";
+import {
+  LumenError,
+  assertSellerActiveForOperation,
+  type AppConfig,
+  listConfiguredNetworks,
+  type SellerStatusResolver
+} from "@lumenbazaar/shared";
 import {
   PaymentVerificationService,
   SettlementService,
@@ -10,6 +16,7 @@ import {
   type ReceiptService
 } from "@lumenbazaar/stellar-payments";
 
+import { getRequestSignal } from "../http/requestContext.js";
 import { parseParams } from "../http/validation.js";
 import { type MetricsService } from "../services/metrics.js";
 import { type ReadinessService } from "../services/readiness.js";
@@ -19,6 +26,14 @@ import { type ReceiptStatusStreamService } from "../services/receiptStatusStream
 export type FacilitatorRouteOptions = {
   config: AppConfig;
   readiness: ReadinessService;
+  /**
+   * When provided, verify/settle are gated on the payee seller's suspension
+   * state: a suspended seller's resources cannot take new payments (paid).
+   * Receipt reads stay available. The payee is resolved from the payment
+   * payload's `accepted.payTo` via the seller wallet lookup.
+   */
+  resolveSellerStatusByWallet?: (walletAddress: string) => Promise<string | null>;
+  resolveSellerStatus?: SellerStatusResolver;
   /**
    * When provided, `GET /v1/supported` reads which schemes are available from
    * the capability registry instead of (or in addition to) the readiness report.
@@ -55,12 +70,16 @@ export function registerFacilitatorRoutes(app: FastifyInstance, options: Facilit
     const readinessCapabilities = readinessReport.capabilities;
 
     const registry = options.capabilityRegistry?.();
-    const exactEnabled = registry !== undefined
-      ? registry.isSupported("exact", networks[0]?.id ?? "stellar:testnet") && readinessCapabilities.exact
-      : readinessCapabilities.exact;
-    const uptoEnabled = registry !== undefined
-      ? registry.isSupported("upto", networks[0]?.id ?? "stellar:testnet") && readinessCapabilities.upto
-      : readinessCapabilities.upto;
+    const exactEnabled =
+      registry !== undefined
+        ? registry.isSupported("exact", networks[0]?.id ?? "stellar:testnet") &&
+          readinessCapabilities.exact
+        : readinessCapabilities.exact;
+    const uptoEnabled =
+      registry !== undefined
+        ? registry.isSupported("upto", networks[0]?.id ?? "stellar:testnet") &&
+          readinessCapabilities.upto
+        : readinessCapabilities.upto;
 
     const exactKinds = exactEnabled
       ? networks.map((network) => ({
@@ -118,6 +137,7 @@ export function registerFacilitatorRoutes(app: FastifyInstance, options: Facilit
     const network = extractPaymentNetwork(request.body);
 
     try {
+      await assertPayeeSellerActive(request.body, options);
       const result = await verificationService.verify(request.body);
       reply.header("x-correlation-id", result.correlationId);
       options.metrics?.recordVerification(result.network, "accepted");
@@ -139,15 +159,24 @@ export function registerFacilitatorRoutes(app: FastifyInstance, options: Facilit
   app.post("/v1/settle", async (request, reply) => {
     const startedAt = Date.now();
     const network = extractPaymentNetwork(request.body);
+    const signal = getRequestSignal();
 
     try {
-      const result = await settlementService.settle(request.body);
+      await assertPayeeSellerActive(request.body, options);
+      const result = await settlementService.settle(request.body, { signal });
       reply.header("x-correlation-id", result.correlationId);
       await options.receiptStreams?.notifyReceipt(result.receiptId);
       options.metrics?.recordSettlementResult(result.network, "settled");
       options.metrics?.observeFinality(result.network, Date.now() - startedAt, "confirmed");
       return toLumenSettleResponse(result);
     } catch (error) {
+      // Check if error is due to cancellation
+      if (error instanceof DOMException && error.name === "AbortError") {
+        // Don't record as explicit failure; let reconciliation handle it
+        options.metrics?.recordReconciliation(network, "pending");
+        throw error;
+      }
+      
       options.metrics?.recordSettlementResult(network, "failed");
       options.metrics?.observeFinality(network, Date.now() - startedAt, "failed");
       if (
@@ -171,6 +200,54 @@ export function registerFacilitatorRoutes(app: FastifyInstance, options: Facilit
     reply.header("x-correlation-id", receipt.correlationId);
     return receipt;
   });
+}
+
+/**
+ * Suspension gate for new payments: resolve the payee seller from the
+ * payment payload and block the request when that seller is suspended.
+ * Unknown payees (no seller record for the wallet) are left alone — there
+ * is no seller to suspend, and the payment services still validate the
+ * payload itself.
+ */
+async function assertPayeeSellerActive(
+  body: unknown,
+  options: FacilitatorRouteOptions
+): Promise<void> {
+  if (
+    options.resolveSellerStatus === undefined ||
+    options.resolveSellerStatusByWallet === undefined
+  ) {
+    return;
+  }
+  const payTo = extractPaymentPayTo(body);
+  if (payTo === undefined) {
+    return;
+  }
+  const sellerId = await options.resolveSellerStatusByWallet(payTo);
+  if (sellerId === null) {
+    return;
+  }
+  await assertSellerActiveForOperation(options.resolveSellerStatus, sellerId, "paid");
+}
+
+function extractPaymentPayTo(body: unknown): string | undefined {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return undefined;
+  }
+  const paymentPayload = (body as Record<string, unknown>).paymentPayload;
+  if (
+    typeof paymentPayload !== "object" ||
+    paymentPayload === null ||
+    Array.isArray(paymentPayload)
+  ) {
+    return undefined;
+  }
+  const accepted = (paymentPayload as Record<string, unknown>).accepted;
+  if (typeof accepted !== "object" || accepted === null || Array.isArray(accepted)) {
+    return undefined;
+  }
+  const payTo = (accepted as Record<string, unknown>).payTo;
+  return typeof payTo === "string" && payTo.length > 0 ? payTo : undefined;
 }
 
 function extractPaymentNetwork(body: unknown): string {

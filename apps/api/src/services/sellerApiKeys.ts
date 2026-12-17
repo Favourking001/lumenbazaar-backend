@@ -3,14 +3,18 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 
 import {
+  assertSellerActiveForOperation,
+  isSellerApiKeyScopeSubset,
   LumenError,
+  normalizeSellerApiKeyScopes,
   SELLER_API_KEY_MAX_TTL_DAYS,
   SELLER_API_KEY_PREFIX,
   SELLER_API_KEY_ROTATION_OVERLAP_SECONDS,
   sellerApiKeyScopeSchema,
   type SellerApiKey,
   type SellerApiKeyPrincipal,
-  type SellerApiKeyScope
+  type SellerApiKeyScope,
+  type SellerStatusResolver
 } from "@lumenbazaar/shared";
 
 import { type AuditLogService } from "./audit.js";
@@ -196,7 +200,14 @@ export class SellerApiKeyService {
   constructor(
     private readonly store: SellerApiKeyStore = new InMemorySellerApiKeyStore(),
     private readonly auditLogService?: AuditLogService,
-    private readonly now: () => Date = () => new Date()
+    private readonly now: () => Date = () => new Date(),
+    /**
+     * Optional seller-status resolver. When provided, issuing or rotating a
+     * key for a suspended seller is blocked (write); revoking stays allowed
+     * (recovery), and `authenticate` reports the suspension on the principal
+     * instead of rejecting, so reads and recovery can still proceed.
+     */
+    private readonly resolveSellerStatus?: SellerStatusResolver
   ) {}
 
   /**
@@ -204,6 +215,9 @@ export class SellerApiKeyService {
    * only its SHA-256 hash is persisted.
    */
   async createKey(sellerId: string, input: unknown) {
+    if (this.resolveSellerStatus !== undefined) {
+      await assertSellerActiveForOperation(this.resolveSellerStatus, sellerId, "write");
+    }
     const request = createSellerApiKeySchema.parse(input);
     const generated = generateSellerApiKey();
     const expiresAt =
@@ -257,9 +271,27 @@ export class SellerApiKeyService {
    * bounded overlap window so integrations can switch without downtime.
    */
   async rotateKey(sellerId: string, keyId: string, input: unknown = {}) {
+    if (this.resolveSellerStatus !== undefined) {
+      await assertSellerActiveForOperation(this.resolveSellerStatus, sellerId, "write");
+    }
     const previous = await this.requireOwnedKey(sellerId, keyId);
     if (previous.status === "revoked") {
       throw new LumenError("VALIDATION_FAILED", "Revoked API keys cannot be rotated.");
+    }
+
+    // Rotation must never escalate privilege: explicitly requested scopes
+    // have to be a subset of the scopes the previous key already holds.
+    // Widening a key's capabilities requires issuing a new key instead.
+    const requestedScopes = (input as { scopes?: unknown } | null)?.scopes;
+    if (requestedScopes !== undefined) {
+      const parsedScopes = createSellerApiKeySchema.shape.scopes.safeParse(requestedScopes);
+      if (!parsedScopes.success || !isSellerApiKeyScopeSubset(parsedScopes.data, previous.scopes)) {
+        throw new LumenError(
+          "FORBIDDEN",
+          "Rotated API key scopes must not exceed the previous key's granted scopes.",
+          { details: { grantedScopes: [...previous.scopes] } }
+        );
+      }
     }
 
     const rotatedOutAt = this.now();
@@ -289,6 +321,9 @@ export class SellerApiKeyService {
       targetId: previous.id,
       targetType: "seller_api_key",
       metadata: {
+        name: previous.name,
+        scopes: [...replacement.apiKey.scopes],
+        previousScopes: [...previous.scopes],
         rotatedOutAt: rotatedOutAt.toISOString(),
         overlapSeconds: SELLER_API_KEY_ROTATION_OVERLAP_SECONDS,
         replacementKeyId: replacement.apiKey.id
@@ -320,7 +355,7 @@ export class SellerApiKeyService {
       actorType: "seller",
       targetId: record.id,
       targetType: "seller_api_key",
-      metadata: { name: record.name }
+      metadata: { name: record.name, scopes: [...record.scopes] }
     });
 
     return toPublicApiKey(revoked);
@@ -364,11 +399,18 @@ export class SellerApiKeyService {
 
     await this.store.touchLastUsed(record.id, this.now());
 
+    const sellerStatus =
+      this.resolveSellerStatus === undefined
+        ? null
+        : await this.resolveSellerStatus(record.sellerId);
+
     return {
       keyId: record.id,
       sellerId: record.sellerId,
-      scopes: [...record.scopes],
-      expiresAt: record.expiresAt
+      // Normalize so a legacy/unknown stored scope can never widen access.
+      scopes: normalizeSellerApiKeyScopes(record.scopes),
+      expiresAt: record.expiresAt,
+      sellerSuspended: sellerStatus?.status === "suspended"
     };
   }
 
