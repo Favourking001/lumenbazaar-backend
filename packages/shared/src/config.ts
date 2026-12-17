@@ -173,7 +173,8 @@ export const envSchema = z.object({
    * considered stale and results are marked as degraded. Applies to all
    * search endpoints.
    */
-  SEARCH_INDEX_MAX_AGE_MS: z.coerce.number().int().positive().default(300_000) // 5 minutes
+  SEARCH_INDEX_MAX_AGE_MS: z.coerce.number().int().positive().default(300_000), // 5 minutes
+  /**
    * Days seller API key usage audit records are retained before cleanup
    * deletes them. Records carry only the key identifier, route template,
    * outcome class, timestamp, and a keyed source fingerprint.
@@ -588,6 +589,7 @@ export const configKeyMetadata: Record<keyof RawEnv, ConfigKeyMetadata> = {
     sensitivity: "non-secret",
     section: "features",
     description: "Maximum age in milliseconds of search index results before they are marked as stale."
+  },
   SELLER_API_KEY_USAGE_RETENTION_DAYS: {
     owner: "api",
     sensitivity: "non-secret",

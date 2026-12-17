@@ -16,6 +16,7 @@ export const queueNames = {
   outboxRelay: "outbox-relay",
   outboxCleanup: "outbox-cleanup",
   resourcePurge: "resource-purge",
+  catalogReindex: "catalog-reindex",
   deadLetter: "dead-letter",
   quarantine: "dead-letter" // Quarantine jobs use the same dead-letter queue
 } as const;

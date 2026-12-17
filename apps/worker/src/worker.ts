@@ -40,6 +40,10 @@ import {
   type StalePaymentCleanupJobData
 } from "./workers/stalePaymentCleanup.js";
 import { handleResourcePurge, type ResourcePurgeJobData } from "./workers/resourcePurge.js";
+import {
+  handleCatalogReindex,
+  type CatalogReindexJobData
+} from "./workers/catalogReindex.js";
 
 async function traceWorkerJob(
   job: Job<Record<string, unknown>>,
@@ -207,6 +211,7 @@ export class BullMqWorkerBackend implements WorkerBackend {
   private readonly deadLetterQueue: Queue;
   private readonly resourceIndexingQueue: Queue;
   private readonly searchSyncQueue: Queue;
+  private readonly catalogReindexQueue: Queue;
   private readonly allQueues: Map<QueueName, Queue>;
   private readonly metricsService: WorkerMetricsService;
   private metricsInterval: NodeJS.Timer | null = null;
@@ -217,6 +222,7 @@ export class BullMqWorkerBackend implements WorkerBackend {
     this.deadLetterQueue = createBullMqQueue(queueNames.deadLetter, config);
     this.resourceIndexingQueue = createBullMqQueue(queueNames.resourceIndexing, config);
     this.searchSyncQueue = createBullMqQueue(queueNames.searchSync, config);
+    this.catalogReindexQueue = createBullMqQueue(queueNames.catalogReindex, config);
     this.metricsService = createWorkerMetricsService();
 
     // Map all queues for metrics collection
@@ -224,7 +230,8 @@ export class BullMqWorkerBackend implements WorkerBackend {
       [queueNames.settlementConfirmation, this.settlementQueue],
       [queueNames.deadLetter, this.deadLetterQueue],
       [queueNames.resourceIndexing, this.resourceIndexingQueue],
-      [queueNames.searchSync, this.searchSyncQueue]
+      [queueNames.searchSync, this.searchSyncQueue],
+      [queueNames.catalogReindex, this.catalogReindexQueue]
     ]);
   }
 
@@ -443,6 +450,30 @@ export class BullMqWorkerBackend implements WorkerBackend {
       )
     );
 
+    // Add catalog reindex worker
+    this.workers.push(
+      new Worker(
+        queueNames.catalogReindex,
+        async (job: Job<Record<string, unknown>>) =>
+          traceWorkerJob(job, queueNames.catalogReindex, async () => {
+            const payload = await validateJobPayload(
+              job,
+              queueNames.catalogReindex,
+              this.deadLetterQueue
+            );
+            if (payload === null) return; // Job was quarantined
+
+            await handleCatalogReindex(job as Job<CatalogReindexJobData>, {
+              resolveSellerStatus: resolveSellerStatusFromDb
+            });
+            this.recordProcessedJob(job, queueNames.catalogReindex);
+          }, this.metricsService),
+        {
+          connection: this.connection
+        }
+      )
+    );
+
     await Promise.all(this.workers.map(async (worker) => worker.waitUntilReady()));
 
     // Start background metrics collection (every 10 seconds)
@@ -480,7 +511,8 @@ export class BullMqWorkerBackend implements WorkerBackend {
       this.settlementQueue.close(),
       this.deadLetterQueue.close(),
       this.resourceIndexingQueue.close(),
-      this.searchSyncQueue.close()
+      this.searchSyncQueue.close(),
+      this.catalogReindexQueue.close()
     ]);
     await this.connection.quit();
     await disconnectPrismaClient();

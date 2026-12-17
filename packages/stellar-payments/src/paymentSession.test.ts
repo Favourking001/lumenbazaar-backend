@@ -409,8 +409,8 @@ describe("PaymentSessionService", () => {
       const store = new InMemoryPaymentSessionStore();
       const client: GeneratedUptoSessionClient = {
         create_session: vi.fn(async () => "contract_session_redact_1"),
-        settle: vi.fn(async () => ({ transactionHash: "tx_redact_1", ledger: 402 })
-      );
+        settle: vi.fn(async () => ({ transactionHash: "tx_redact_1", ledger: 402 }))
+      };
       const service = new PaymentSessionService(enabledConfig(), {
         bindings: createGeneratedUptoSessionBindings(() => client),
         store
@@ -619,6 +619,9 @@ describe("PaymentSessionService", () => {
     });
   });
 });
+
+describe("PrismaPaymentSessionStore", () => {
+  it("maps rows to domain objects and delegates all store operations", async () => {
       const now = new Date("2026-10-20T12:00:00.000Z");
       const mockSessionRow = {
         id: "session_mock_1",
@@ -733,7 +736,7 @@ describe("PaymentSessionService", () => {
 
       const claimed = await store.claimSessionForSettlement("session_mock_1");
       expect(claimed?.id).toBe("session_mock_1");
-    });
+  }); // end it "maps rows..."
 
     it("translates Prisma unique constraint violation (P2002) to REPLAY_DETECTED", async () => {
       const mockDb: PaymentSessionDatabaseClient = {
@@ -777,7 +780,6 @@ describe("PaymentSessionService", () => {
         code: "REPLAY_DETECTED"
       });
     });
-  });
 });
 
 function enabledConfig() {

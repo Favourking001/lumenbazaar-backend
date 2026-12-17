@@ -615,7 +615,6 @@ export class InMemoryResourceStore implements ResourceStore {
 
     this.resources.set(resourceId, tombstoned);
   }
-}
 
   async bulkSetResourceStatus(input: BulkSetResourceStatusInput) {
     // Validate the whole batch and apply it in one synchronous section, with

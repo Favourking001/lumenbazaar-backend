@@ -35,7 +35,8 @@ export const schemaIds = {
   stalePaymentCleanup: "stale-payment-cleanup",
   webhookDelivery: "webhook-delivery",
   outboxRelay: "outbox-relay",
-  outboxCleanup: "outbox-cleanup"
+  outboxCleanup: "outbox-cleanup",
+  catalogReindex: "catalog-reindex"
 } as const;
 
 export type SchemaId = (typeof schemaIds)[keyof typeof schemaIds];
@@ -178,6 +179,34 @@ export const outboxCleanupSchemaV1 = z.object({
 
 export type OutboxCleanupPayload = z.infer<typeof outboxCleanupSchemaV1>;
 
+/**
+ * Catalog reindex job - performs a resumable full reindex of the catalog.
+ * Each invocation processes one batch and updates a persistent run record so
+ * a restarted worker can resume from the last committed cursor rather than
+ * starting over. Only one "running" run is allowed at a time.
+ */
+export const catalogReindexSchemaV1 = z.object({
+  action: z
+    .enum(["full_reindex", "cancel_reindex"])
+    .describe("full_reindex: process a batch; cancel_reindex: stop the run"),
+  runId: z
+    .string()
+    .max(128)
+    .optional()
+    .describe("Run ID to resume or cancel; omit to start or find the active run"),
+  cancelledBy: z
+    .string()
+    .optional()
+    .describe("Actor requesting cancellation (required for cancel_reindex)"),
+  batchSize: z.number().int().min(1).max(500).optional().describe("Resources per batch"),
+  workerId: z
+    .string()
+    .optional()
+    .describe("Worker instance identity; generated if not supplied")
+});
+
+export type CatalogReindexPayload = z.infer<typeof catalogReindexSchemaV1>;
+
 // ============================================================================
 // Schema Registry
 // ============================================================================
@@ -213,6 +242,9 @@ export const schemaRegistry = {
   },
   [schemaIds.outboxCleanup]: {
     v1: outboxCleanupSchemaV1
+  },
+  [schemaIds.catalogReindex]: {
+    v1: catalogReindexSchemaV1
   }
 } as const;
 
@@ -255,6 +287,7 @@ export type PayloadBySchemaId = {
   [schemaIds.webhookDelivery]: WebhookDeliveryPayload;
   [schemaIds.outboxRelay]: OutboxRelayPayload;
   [schemaIds.outboxCleanup]: OutboxCleanupPayload;
+  [schemaIds.catalogReindex]: CatalogReindexPayload;
 };
 
 /**
@@ -269,7 +302,8 @@ export type AnyJobPayload =
   | StalePaymentCleanupPayload
   | WebhookDeliveryPayload
   | OutboxRelayPayload
-  | OutboxCleanupPayload;
+  | OutboxCleanupPayload
+  | CatalogReindexPayload;
 
 /**
  * Quarantine reason enumeration.
