@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import { type PrismaClient } from "@prisma/client";
 import * as StellarSdk from "@stellar/stellar-sdk";
@@ -11,7 +12,11 @@ import {
   runTransactionWithRetry,
   runWithTransactionRetry
 } from "@lumenbazaar/shared";
-import { createHorizonClient } from "@lumenbazaar/stellar-payments";
+import {
+  createHorizonClient,
+  validateLedgerSequenceMonotonicity,
+  getLedgerSequenceConflictAction
+} from "@lumenbazaar/stellar-payments";
 
 import { enqueueSettlementConfirmation } from "../jobQueue.js";
 
@@ -196,6 +201,45 @@ export async function handleSettlementConfirmation(
       "utf8"
     )
     .digest("hex");
+  
+  // Validate ledger sequence monotonicity before persisting
+  const sequenceValidation = validateLedgerSequenceMonotonicity(
+    { ledger: state.ledger, transactionHash },
+    settlement,
+    attempt.receipt ?? undefined
+  );
+  const sequenceAction = getLedgerSequenceConflictAction(sequenceValidation);
+
+  if (sequenceAction === "reject_and_quarantine") {
+    const reason = `Ledger sequence validation rejected: ${sequenceValidation.reason}. Current: ${sequenceValidation.currentLedger}, Incoming: ${sequenceValidation.incomingLedger}`;
+    await recordNeedsReview(db, attempt.id, settlement.id, reason);
+    await job.log(
+      `Settlement ${settlement.id} rejected due to invalid ledger sequence: ${sequenceValidation.reason}`
+    );
+    return;
+  }
+
+  // For equal_ledger_conflict, accept but audit the disagreement
+  if (sequenceAction === "accept_and_audit") {
+    await db.auditLog.create({
+      data: {
+        correlationId: attempt.correlationId,
+        actorType: "system",
+        action: "settlement.ledger_sequence_conflict",
+        targetType: "settlement",
+        targetId: settlement.id,
+        metadata: {
+          reason: sequenceValidation.reason,
+          currentLedger: sequenceValidation.currentLedger,
+          incomingLedger: sequenceValidation.incomingLedger,
+          persistedTransactionHash: settlement.transactionHash,
+          incomingTransactionHash: transactionHash,
+          details: sequenceValidation.details
+        }
+      }
+    });
+  }
+
   await runTransactionWithRetry(
     db,
     { operation: "settlement.reconciliation_confirmed", idempotencyKey: attempt.id },
