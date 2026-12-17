@@ -15,6 +15,24 @@ groups:
           severity: critical
         annotations:
           runbook: docs/operations/payment-incidents.md#signer-failure
+      - alert: LumenBazaarWorkerClockSkewExceeded
+        expr: lumenbazaar_worker_clock_skew_alert_active == 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Worker clock skew exceeds threshold on {{ $labels.network }}
+          description: Worker wall-clock has drifted beyond the operational threshold against Stellar ledger time. Issue #221.
+          runbook: docs/operations/payment-incidents.md#clock-skew
+      - alert: LumenBazaarWorkerClockSkewMeasurementFailed
+        expr: lumenbazaar_worker_clock_skew_status{status="unknown"} == 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Unable to measure worker clock skew on {{ $labels.network }}
+          description: Worker clock skew measurement is unavailable; cannot correlate worker time with ledger time.
+          runbook: docs/operations/payment-incidents.md#clock-skew-measurement-failed
       - alert: LumenBazaarSettlementStuck
         expr: lumenbazaar_stuck_settlements > 0
         for: 10m
