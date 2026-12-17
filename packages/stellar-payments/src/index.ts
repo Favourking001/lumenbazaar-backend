@@ -1,6 +1,7 @@
 export const stellarPaymentsPackage = "@lumenbazaar/stellar-payments";
 
 export * from "./adapterStartupCheck.js";
+export * from "./clockSkewMonitor.js";
 
 export * from "./amounts.js";
 export * from "./addresses.js";
