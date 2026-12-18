@@ -17,6 +17,7 @@ import { type NetworkHealthJobData } from "./workers/networkHealth.js";
 import { type ReceiptFinalizerJobData } from "./workers/receiptFinalizer.js";
 import { type StalePaymentCleanupJobData } from "./workers/stalePaymentCleanup.js";
 import { type WebhookDeliveryJobInput } from "./workers/webhookDelivery.js";
+import { type CatalogReindexJobData } from "./workers/catalogReindex.js";
 
 /**
  * Create a job envelope with traceparent and lineage context.
@@ -56,6 +57,7 @@ export type JobQueues = {
   receiptFinalizer: Queue;
   stalePaymentCleanup: Queue;
   webhookDelivery: Queue;
+  catalogReindex: Queue;
   deadLetter: Queue;
 };
 
@@ -69,6 +71,7 @@ export function createJobQueues(config: AppConfig): JobQueues {
     receiptFinalizer: createBullMqQueue(queueNames.receiptFinalizer, config),
     stalePaymentCleanup: createBullMqQueue(queueNames.stalePaymentCleanup, config),
     webhookDelivery: createBullMqQueue(queueNames.webhookDelivery, config),
+    catalogReindex: createBullMqQueue(queueNames.catalogReindex, config),
     deadLetter: createBullMqQueue(queueNames.deadLetter, config)
   };
 }
@@ -348,6 +351,39 @@ export async function enqueueWebhookDelivery(
       delay: delayMs
     },
     removeOnComplete: 1000, // Keep completed jobs for audit
+    removeOnFail: false
+  });
+}
+
+/**
+ * Enqueue a full catalog reindex batch job. Each invocation processes one
+ * bounded batch and persists a checkpoint so a restarted worker resumes from
+ * the last committed cursor.
+ *
+ * Pass `runId` to target an existing run; omit it to let the worker find or
+ * create the active run. Use a stable `jobId` to make repeated enqueues of
+ * the same run idempotent.
+ */
+export async function enqueueCatalogReindex(
+  queue: Queue,
+  data: CatalogReindexJobData,
+  {
+    maxAttempts = 5,
+    jobId
+  }: {
+    maxAttempts?: number;
+    jobId?: string;
+  } = {}
+) {
+  const envelope = createEnvelopeWithTraceparent(data, schemaIds.catalogReindex);
+  return queue.add("catalog-reindex", envelope, {
+    ...(jobId === undefined ? {} : { jobId }),
+    attempts: maxAttempts,
+    backoff: {
+      type: "exponential",
+      delay: 1000
+    },
+    removeOnComplete: 1000,
     removeOnFail: false
   });
 }
