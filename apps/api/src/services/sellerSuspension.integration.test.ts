@@ -46,14 +46,17 @@ describePostgres("durable seller suspension", () => {
 
     expect(seller.status).toBe("active");
 
-    const suspended = await sellerService.suspendSeller(seller.id, "operator review");
+    const suspended = await sellerService.suspendSeller(seller.id, {
+      reasonCode: "operator_review",
+      reasonNote: "operator review"
+    });
     expect(suspended.status).toBe("suspended");
     expect(suspended.suspendedAt).not.toBeNull();
 
     // Re-reading through a fresh store sees the same suspended state.
     const reread = await new SellerService(new PrismaSellerStore(client)).getSeller(seller.id);
     expect(reread.status).toBe("suspended");
-    expect(reread.suspensionReason).toBe("operator review");
+    expect(reread.suspensionReason).toBe("operator_review");
 
     await expect(
       resourceService.createResource({
@@ -74,7 +77,9 @@ describePostgres("durable seller suspension", () => {
       })
     ).rejects.toMatchObject({ code: "SELLER_SUSPENDED" });
 
-    const reinstated = await sellerService.reinstateSeller(seller.id);
+    const reinstated = await sellerService.reinstateSeller(seller.id, {
+      reasonCode: "issue_resolved"
+    });
     expect(reinstated.status).toBe("active");
     expect(reinstated.suspendedAt).toBeNull();
   });

@@ -48,7 +48,7 @@
     "/health": {
       "get": {
         "operationId": "getHealth",
-        "summary": "Liveness probe — returns 200 while the process is running. Performs no I/O.",
+        "summary": "Liveness probe — returns 200 while the process is running, with public build and revision metadata. Performs no I/O.",
         "tags": ["metadata"],
         "responses": {
           "200": {
@@ -75,12 +75,36 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["ok", "service", "app"],
+                  "required": [
+                    "ok",
+                    "service",
+                    "app",
+                    "commit",
+                    "build",
+                    "openApiRevision",
+                    "runtimeCapabilityRevision"
+                  ],
                   "additionalProperties": false,
                   "properties": {
                     "ok": { "type": "boolean", "enum": [true] },
                     "service": { "type": "string" },
-                    "app": { "type": "string" }
+                    "app": { "type": "string" },
+                    "commit": {
+                      "type": "string",
+                      "description": "Public and stable. Source commit this build was produced from (hex object id), or \"unknown\" when it cannot be determined."
+                    },
+                    "build": {
+                      "type": "string",
+                      "description": "Public and stable. Deterministic build identifier derived from the API version and commit (for example \"0.1.0+000ec312cbd7\"), or \"unknown\" when the commit is unknown."
+                    },
+                    "openApiRevision": {
+                      "type": "string",
+                      "description": "Public and stable. \"sha256:<hex>\" revision of the canonical OpenAPI document this process serves; identical builds report identical revisions. \"unknown\" if it cannot be computed."
+                    },
+                    "runtimeCapabilityRevision": {
+                      "type": "string",
+                      "description": "Public and stable. \"sha256:<hex>\" revision of the sorted runtime capability set (registered scheme/network pairs) in this process, or \"unknown\" before the capability registry is built."
+                    }
                   }
                 }
               }
@@ -777,7 +801,7 @@
     "/version": {
       "get": {
         "operationId": "getVersion",
-        "summary": "Return backend version and environment.",
+        "summary": "Return backend version, public build and revision metadata, and environment.",
         "tags": ["metadata"],
         "responses": {
           "200": {
@@ -801,7 +825,45 @@
               }
             },
             "content": {
-              "application/json": { "schema": { "type": "object", "additionalProperties": true } }
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "service",
+                    "version",
+                    "commit",
+                    "build",
+                    "openApiRevision",
+                    "runtimeCapabilityRevision",
+                    "environment"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "service": { "type": "string" },
+                    "version": { "type": "string", "description": "API version of this build." },
+                    "commit": {
+                      "type": "string",
+                      "description": "Public and stable. Source commit this build was produced from (hex object id), or \"unknown\" when it cannot be determined."
+                    },
+                    "build": {
+                      "type": "string",
+                      "description": "Public and stable. Deterministic build identifier derived from the API version and commit (for example \"0.1.0+000ec312cbd7\"), or \"unknown\" when the commit is unknown."
+                    },
+                    "openApiRevision": {
+                      "type": "string",
+                      "description": "Public and stable. \"sha256:<hex>\" revision of the canonical OpenAPI document this process serves; identical builds report identical revisions. \"unknown\" if it cannot be computed."
+                    },
+                    "runtimeCapabilityRevision": {
+                      "type": "string",
+                      "description": "Public and stable. \"sha256:<hex>\" revision of the sorted runtime capability set (registered scheme/network pairs) in this process, or \"unknown\" before the capability registry is built."
+                    },
+                    "environment": {
+                      "type": "string",
+                      "enum": ["local", "testnet", "staging", "mainnet"]
+                    }
+                  }
+                }
+              }
             }
           },
           "429": {
@@ -2608,7 +2670,10 @@
                       "description": "Seller lifecycle status. A suspended seller cannot perform write or paid-resource operations; reads and recovery operations remain available."
                     },
                     "suspendedAt": { "type": ["string", "null"], "format": "date-time" },
-                    "suspensionReason": { "type": ["string", "null"] },
+                    "suspensionReason": {
+                      "type": ["string", "null"],
+                      "description": "Stable reason code recorded when the seller was suspended (see the seller.suspend allowlist); null while active. The optional note is kept on the audit record only."
+                    },
                     "createdAt": { "type": "string", "format": "date-time" },
                     "updatedAt": { "type": "string", "format": "date-time" }
                   }
@@ -2758,7 +2823,10 @@
                       "description": "Seller lifecycle status. A suspended seller cannot perform write or paid-resource operations; reads and recovery operations remain available."
                     },
                     "suspendedAt": { "type": ["string", "null"], "format": "date-time" },
-                    "suspensionReason": { "type": ["string", "null"] },
+                    "suspensionReason": {
+                      "type": ["string", "null"],
+                      "description": "Stable reason code recorded when the seller was suspended (see the seller.suspend allowlist); null while active. The optional note is kept on the audit record only."
+                    },
                     "createdAt": { "type": "string", "format": "date-time" },
                     "updatedAt": { "type": "string", "format": "date-time" }
                   }
@@ -5465,7 +5533,7 @@
       },
       "patch": {
         "operationId": "updateResource",
-        "summary": "Update mutable paid resource fields. Requires an optimistic-concurrency precondition: the version read, in the If-Match header or the version body field. A stale version returns 409 RESOURCE_VERSION_CONFLICT.",
+        "summary": "Update mutable paid resource fields. Requires an optimistic-concurrency precondition (the version read, in the If-Match header or the version body field; a stale version returns 409 RESOURCE_VERSION_CONFLICT) and a privileged-mutation reasonCode.",
         "tags": ["resources"],
         "parameters": [
           {
@@ -5482,7 +5550,8 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Partial resource fields to update, plus the optimistic-concurrency precondition. Every field except version is optional; version is the expected current resource version and is required unless If-Match is sent.",
+                "description": "Partial resource fields to update, plus the optimistic-concurrency precondition and the privileged-mutation reason. reasonCode is required; version is the expected current resource version and is required unless If-Match is sent.",
+                "required": ["reasonCode"],
                 "properties": {
                   "id": { "type": "string" },
                   "sellerId": { "type": "string" },
@@ -5514,7 +5583,24 @@
                     "description": "Expected current resource version. Required unless the If-Match header is sent; the header wins when both are sent."
                   },
                   "createdAt": { "type": "string", "format": "date-time" },
-                  "updatedAt": { "type": "string", "format": "date-time" }
+                  "updatedAt": { "type": "string", "format": "date-time" },
+                  "reasonCode": {
+                    "type": "string",
+                    "enum": [
+                      "content_correction",
+                      "pricing_update",
+                      "metadata_update",
+                      "moderation_action",
+                      "seller_request",
+                      "other"
+                    ],
+                    "description": "Stable reason code for resource.update. Required. The catch-all code \"other\" also requires a reasonNote."
+                  },
+                  "reasonNote": {
+                    "type": ["string", "null"],
+                    "maxLength": 500,
+                    "description": "Optional note explaining the action. Length-limited and redacted before it is persisted or exposed in audit records."
+                  }
                 }
               }
             }
@@ -5730,7 +5816,7 @@
       },
       "delete": {
         "operationId": "deleteResource",
-        "summary": "Deactivate a paid resource. Requires an optimistic-concurrency precondition: the version read, in the If-Match header. A stale version returns 409 RESOURCE_VERSION_CONFLICT.",
+        "summary": "Soft-delete a paid resource. Requires an optimistic-concurrency precondition (the version read, in the If-Match header; a stale version returns 409 RESOURCE_VERSION_CONFLICT) and a privileged-mutation reasonCode, in the JSON body or the x-reason-code header.",
         "tags": ["resources"],
         "parameters": [
           {
@@ -5741,6 +5827,35 @@
             "schema": { "type": "string", "pattern": "^\"?[1-9][0-9]*\"?$" }
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["reasonCode"],
+                "properties": {
+                  "reasonCode": {
+                    "type": "string",
+                    "enum": [
+                      "seller_request",
+                      "moderation_action",
+                      "duplicate_listing",
+                      "compliance_hold",
+                      "other"
+                    ],
+                    "description": "Stable reason code for resource.soft_delete. Required. The catch-all code \"other\" also requires a reasonNote."
+                  },
+                  "reasonNote": {
+                    "type": ["string", "null"],
+                    "maxLength": 500,
+                    "description": "Optional note explaining the action. Length-limited and redacted before it is persisted or exposed in audit records."
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful response",
@@ -6236,7 +6351,7 @@
     "/v1/resources/{id}/rollback": {
       "post": {
         "operationId": "rollbackResource",
-        "summary": "Roll back a resource to a historical version, creating a new immutable version. Requires an optimistic-concurrency precondition: the version read, in the If-Match header. A stale version returns 409 RESOURCE_VERSION_CONFLICT.",
+        "summary": "Roll back a resource to a historical version, creating a new immutable version. Requires an optimistic-concurrency precondition (the version read, in the If-Match header; a stale version returns 409 RESOURCE_VERSION_CONFLICT) and a privileged-mutation reasonCode.",
         "tags": ["resources"],
         "parameters": [
           {
@@ -6253,12 +6368,28 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["version"],
+                "required": ["version", "reasonCode"],
                 "properties": {
                   "version": {
                     "type": "integer",
                     "minimum": 1,
                     "description": "Historical version number to roll back to."
+                  },
+                  "reasonCode": {
+                    "type": "string",
+                    "enum": [
+                      "defective_update",
+                      "moderation_action",
+                      "seller_request",
+                      "incident_recovery",
+                      "other"
+                    ],
+                    "description": "Stable reason code for resource.rollback. Required. The catch-all code \"other\" also requires a reasonNote."
+                  },
+                  "reasonNote": {
+                    "type": ["string", "null"],
+                    "maxLength": 500,
+                    "description": "Optional note explaining the action. Length-limited and redacted before it is persisted or exposed in audit records."
                   }
                 }
               }
@@ -6360,6 +6491,251 @@
                         "createdAt": { "type": "string", "format": "date-time" }
                       }
                     }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Version conflict. The resource was modified by another writer after the version the caller read. The error body uses code RESOURCE_VERSION_CONFLICT and carries expectedVersion and currentVersion in details; re-read the resource and retry with the current version.",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded. The client must wait before retrying. See Retry-After header.",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/resources/{id}/restore": {
+      "post": {
+        "operationId": "restoreResource",
+        "summary": "Restore a soft-deleted resource within its restoration window. Requires an optimistic-concurrency precondition (the version read, in the If-Match header; a stale version returns 409 RESOURCE_VERSION_CONFLICT) and a privileged-mutation reasonCode, in the JSON body or the x-reason-code header.",
+        "tags": ["resources"],
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "description": "Expected current resource version, as a bare integer (If-Match: 3) or a quoted strong entity tag (If-Match: \"3\").",
+            "schema": { "type": "string", "pattern": "^\"?[1-9][0-9]*\"?$" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["reasonCode"],
+                "properties": {
+                  "reasonCode": {
+                    "type": "string",
+                    "enum": [
+                      "seller_request",
+                      "moderation_reversed",
+                      "accidental_deletion",
+                      "compliance_cleared",
+                      "other"
+                    ],
+                    "description": "Stable reason code for resource.restore. Required. The catch-all code \"other\" also requires a reasonNote."
+                  },
+                  "reasonNote": {
+                    "type": ["string", "null"],
+                    "maxLength": 500,
+                    "description": "Optional note explaining the action. Length-limited and redacted before it is persisted or exposed in audit records."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "sellerId",
+                    "type",
+                    "name",
+                    "description",
+                    "url",
+                    "routeTemplate",
+                    "network",
+                    "payTo",
+                    "assetCode",
+                    "assetIssuer",
+                    "amount",
+                    "inputSchema",
+                    "outputSchema",
+                    "extensions",
+                    "status"
+                  ],
+                  "properties": {
+                    "id": { "type": "string" },
+                    "sellerId": { "type": "string" },
+                    "type": { "type": "string", "enum": ["http", "mcp"] },
+                    "name": { "type": "string" },
+                    "description": { "type": "string" },
+                    "url": { "type": "string", "format": "uri" },
+                    "displayUrl": { "type": ["string", "null"] },
+                    "routeTemplate": { "type": "string" },
+                    "network": { "type": "string", "enum": ["stellar:testnet", "stellar:pubnet"] },
+                    "payTo": { "type": "string" },
+                    "assetCode": { "type": "string" },
+                    "assetIssuer": { "type": "string" },
+                    "amount": { "type": "string" },
+                    "inputSchema": { "type": "object", "additionalProperties": true },
+                    "outputSchema": { "type": "object", "additionalProperties": true },
+                    "extensions": { "type": "object", "additionalProperties": true },
+                    "status": { "type": "string", "enum": ["draft", "active", "inactive"] },
+                    "version": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "Optimistic-concurrency version. Starts at 1 and increments atomically on every update, delete, or rollback. Mutations must supply the version they read, in the If-Match header or the version request field; a stale version is rejected with 409 RESOURCE_VERSION_CONFLICT."
+                    },
+                    "createdAt": { "type": "string", "format": "date-time" },
+                    "updatedAt": { "type": "string", "format": "date-time" }
                   }
                 }
               }

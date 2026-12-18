@@ -11,14 +11,17 @@ import {
   resolveSellerDomainVerificationState,
   type Seller,
   type SellerDomain,
+  type PrivilegedReasonInput,
   type SellerDomainVerificationState,
   type SellerOperationKind,
   type SellerStatus,
-  type SellerSuspensionInfo
+  type SellerSuspensionInfo,
+  validatePrivilegedReason
 } from "@lumenbazaar/shared";
 import { assertStellarPublicKey } from "@lumenbazaar/stellar-payments";
 
 import { type AuditLogService } from "./audit.js";
+import { InMemoryCatalogVersion } from "./discoveryCache.js";
 
 const domainPattern =
   /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])$/i;
@@ -73,10 +76,18 @@ export type SellerStore = {
    * reinstating clears both. Implemented by the store so the status change
    * is atomic with the seller row.
    */
-  setSellerStatus: (sellerId: string, status: SellerStatus, reason?: string) => Promise<Seller>;
+  setSellerStatus: (
+    sellerId: string,
+    status: SellerStatus,
+    reason: PrivilegedReasonInput
+  ) => Promise<Seller>;
 };
 
 export class InMemorySellerStore implements SellerStore {
+  constructor(
+    private readonly catalogVersion: InMemoryCatalogVersion = new InMemoryCatalogVersion()
+  ) {}
+
   private readonly sellers = new Map<string, Seller>();
   private readonly byWallet = new Map<string, string>();
   private readonly domains = new Map<string, SellerDomain>();
@@ -178,7 +189,15 @@ export class InMemorySellerStore implements SellerStore {
     return updated;
   }
 
-  async setSellerStatus(sellerId: string, status: SellerStatus, reason?: string) {
+  async setSellerStatus(
+    sellerId: string,
+    status: SellerStatus,
+    reasonInput: PrivilegedReasonInput
+  ) {
+    const reason = validatePrivilegedReason(
+      status === "suspended" ? "seller.suspend" : "seller.reinstate",
+      reasonInput
+    );
     const seller = this.sellers.get(sellerId);
 
     if (seller === undefined) {
@@ -190,11 +209,16 @@ export class InMemorySellerStore implements SellerStore {
       ...seller,
       status,
       suspendedAt: status === "suspended" ? now : null,
-      suspensionReason: status === "suspended" ? (reason ?? null) : null,
+      // Only the stable reason code is stored on the seller; the note lives
+      // on the audit record.
+      suspensionReason: status === "suspended" ? reason.reasonCode : null,
       updatedAt: now
     };
 
     this.sellers.set(sellerId, updated);
+    // Suspension/reinstatement changes what discovery may return, so it is
+    // a searchable catalog change and advances the catalog version.
+    this.catalogVersion.advance();
     return updated;
   }
 }
@@ -330,7 +354,9 @@ export class SellerService {
    * entry point: API keys, existing sessions, and queued work are all gated
    * on the stored status, so no per-route change is needed to enforce it.
    */
-  async suspendSeller(sellerId: string, reason?: string) {
+  async suspendSeller(sellerId: string, reasonInput: PrivilegedReasonInput) {
+    // Fail closed: no valid reason code, no suspension.
+    const reason = validatePrivilegedReason("seller.suspend", reasonInput);
     const seller = await this.store.setSellerStatus(sellerId, "suspended", reason);
 
     await this.auditLogService?.record({
@@ -338,22 +364,27 @@ export class SellerService {
       actorType: "system",
       targetId: seller.id,
       targetType: "seller",
-      metadata: { reason: reason ?? null, suspendedAt: seller.suspendedAt }
+      metadata: {
+        reasonCode: reason.reasonCode,
+        reasonNote: reason.reasonNote,
+        suspendedAt: seller.suspendedAt
+      }
     });
 
     return seller;
   }
 
   /** Reinstate a suspended seller. Clears the suspension timestamp and reason. */
-  async reinstateSeller(sellerId: string) {
-    const seller = await this.store.setSellerStatus(sellerId, "active");
+  async reinstateSeller(sellerId: string, reasonInput: PrivilegedReasonInput) {
+    const reason = validatePrivilegedReason("seller.reinstate", reasonInput);
+    const seller = await this.store.setSellerStatus(sellerId, "active", reason);
 
     await this.auditLogService?.record({
       action: "seller.reinstated",
       actorType: "system",
       targetId: seller.id,
       targetType: "seller",
-      metadata: {}
+      metadata: { reasonCode: reason.reasonCode, reasonNote: reason.reasonNote }
     });
 
     return seller;

@@ -11,6 +11,7 @@ import {
 } from "./catalogPersistence.js";
 import { InMemoryResourceIndexingQueue } from "./cataloging.js";
 import { DiscoveryService } from "./discovery.js";
+import { InMemoryDiscoveryCacheStore } from "./discoveryCache.js";
 import { ResourceService } from "./resources.js";
 import { SearchService } from "./search.js";
 import { SellerService } from "./sellers.js";
@@ -31,6 +32,7 @@ describePostgres("durable catalog persistence", () => {
     await client.resource.deleteMany();
     await client.sellerDomain.deleteMany();
     await client.seller.deleteMany();
+    await client.catalogVersion.deleteMany();
   });
 
   afterEach(async () => {
@@ -94,7 +96,8 @@ describePostgres("durable catalog persistence", () => {
 
     const updated = await restartedResources.updateResource(resource.id, {
       description: "Counts words, characters, and sentences in supplied text.",
-      version: 1
+      version: 1,
+      reasonCode: "content_correction"
     });
     await expect(
       client.resourceVersion.count({ where: { resourceId: resource.id } })
@@ -104,7 +107,8 @@ describePostgres("durable catalog persistence", () => {
     ).resolves.toMatchObject({ stale: true });
     await restartedSearch.indexResource(updated);
     await restartedResources.deleteResource(resource.id, undefined, {
-      expectedVersion: 2
+      expectedVersion: 2,
+      reason: { reasonCode: "seller_request" }
     });
 
     await expect(new DiscoveryService(restartedResources).browse({})).resolves.toMatchObject({
@@ -141,10 +145,12 @@ describePostgres("durable catalog persistence", () => {
     // Two writers race with the same expected version: exactly one may win.
     const attempts = await Promise.allSettled([
       resourceService.updateResource(resource.id, { name: "writer A" }, undefined, {
-        expectedVersion: 1
+        expectedVersion: 1,
+        reason: { reasonCode: "content_correction" }
       }),
       resourceService.updateResource(resource.id, { name: "writer B" }, undefined, {
-        expectedVersion: 1
+        expectedVersion: 1,
+        reason: { reasonCode: "content_correction" }
       })
     ]);
     const fulfilled = attempts.filter((attempt) => attempt.status === "fulfilled");
@@ -180,9 +186,60 @@ describePostgres("durable catalog persistence", () => {
       resource.id,
       { name: "writer C" },
       undefined,
-      { expectedVersion: 2 }
+      { expectedVersion: 2, reason: { reasonCode: "content_correction" } }
     );
     expect(retried.version).toBe(3);
+  });
+
+  it("advances the catalog version only on committed searchable changes (issue #152)", async () => {
+    const config = loadConfig({});
+    const sellerService = new SellerService(new PrismaSellerStore(client));
+    const resourceStore = new PrismaResourceStore(client);
+    const resourceService = new ResourceService(config, sellerService, resourceStore);
+    const discovery = new DiscoveryService(resourceService, undefined, {
+      cacheStore: new InMemoryDiscoveryCacheStore()
+    });
+    const seller = await sellerService.createSeller({
+      displayName: "Versioned Tools",
+      walletAddress: localIssuerPublicKey,
+      domain: "versioned.example"
+    });
+
+    expect(await resourceStore.getCatalogVersion()).toBe(0);
+    const resource = await resourceService.createResource(resourceInput(seller.id));
+    expect(await resourceStore.getCatalogVersion()).toBe(1);
+    await expect(discovery.browse({})).resolves.toMatchObject({
+      resources: [{ id: resource.id, name: "Text Statistics" }]
+    });
+
+    // A failed (rolled-back) mutation must not advance the version.
+    await expect(
+      resourceService.updateResource(resource.id, { name: "Stale Write" }, undefined, {
+        expectedVersion: 99
+      })
+    ).rejects.toMatchObject({ code: "RESOURCE_VERSION_CONFLICT" });
+    expect(await resourceStore.getCatalogVersion()).toBe(1);
+
+    // Concurrent committed mutations each advance the version exactly once,
+    // so the result is monotonic with no lost increments.
+    await Promise.all(
+      Array.from({ length: 5 }, (_, index) =>
+        resourceStore.createResource({
+          ...resourceInput(seller.id),
+          name: `Concurrent Tool ${index}`,
+          status: "active"
+        })
+      )
+    );
+    expect(await resourceStore.getCatalogVersion()).toBe(6);
+
+    // The response cached at version 1 is unreachable after the mutations.
+    const browsed = await discovery.browse({});
+    expect(browsed.resources).toHaveLength(6);
+
+    // Seller suspension is a searchable change and advances the version too.
+    await sellerService.suspendSeller(seller.id, "operator review");
+    expect(await resourceStore.getCatalogVersion()).toBe(7);
   });
 });
 

@@ -1,4 +1,11 @@
-import { getReleaseCommit, SELLER_API_KEY_SCOPES, serviceName } from "@lumenbazaar/shared";
+import {
+  MAX_REASON_NOTE_LENGTH,
+  PRIVILEGED_REASON_CODES,
+  SELLER_API_KEY_SCOPES,
+  getReleaseCommit,
+  serviceName,
+  type PrivilegedOperation
+} from "@lumenbazaar/shared";
 
 type HttpMethod = "get" | "post" | "patch" | "delete";
 type SchemaObject = Record<string, unknown>;
@@ -53,14 +60,60 @@ const jsonObject: SchemaObject = {
   additionalProperties: true
 };
 
+/**
+ * Public, stable build/revision metadata carried by health responses so
+ * clients and operators can detect mixed or incompatible replicas. Every
+ * field is safe to expose unauthenticated: no host paths, secrets, or
+ * environment values are included, revisions are one-way hashes, and any
+ * value that cannot be determined is reported as "unknown" without
+ * affecting liveness.
+ */
+const buildMetadataProperties: SchemaObject = {
+  commit: {
+    type: "string",
+    description:
+      'Public and stable. Source commit this build was produced from (hex object id), or "unknown" when it cannot be determined.'
+  },
+  build: {
+    type: "string",
+    description:
+      'Public and stable. Deterministic build identifier derived from the API version and commit (for example "0.1.0+000ec312cbd7"), or "unknown" when the commit is unknown.'
+  },
+  openApiRevision: {
+    type: "string",
+    description:
+      'Public and stable. "sha256:<hex>" revision of the canonical OpenAPI document this process serves; identical builds report identical revisions. "unknown" if it cannot be computed.'
+  },
+  runtimeCapabilityRevision: {
+    type: "string",
+    description:
+      'Public and stable. "sha256:<hex>" revision of the sorted runtime capability set (registered scheme/network pairs) in this process, or "unknown" before the capability registry is built.'
+  }
+};
+
+const buildMetadataFields = ["commit", "build", "openApiRevision", "runtimeCapabilityRevision"];
+
 const livenessResponse: SchemaObject = {
   type: "object",
-  required: ["ok", "service", "app"],
+  required: ["ok", "service", "app", ...buildMetadataFields],
   additionalProperties: false,
   properties: {
     ok: { type: "boolean", enum: [true] },
     service: { type: "string" },
-    app: { type: "string" }
+    app: { type: "string" },
+    ...buildMetadataProperties
+  }
+};
+
+const versionResponse: SchemaObject = {
+  type: "object",
+  required: ["service", "version", ...buildMetadataFields, "environment"],
+  additionalProperties: false,
+  properties: {
+    service: { type: "string" },
+    version: { type: "string", description: "API version of this build." },
+    ...buildMetadataProperties,
+    environment: { type: "string", enum: ["local", "testnet", "staging", "mainnet"] }
   }
 };
 
@@ -303,7 +356,11 @@ const seller: SchemaObject = {
         "Seller lifecycle status. A suspended seller cannot perform write or paid-resource operations; reads and recovery operations remain available."
     },
     suspendedAt: { type: ["string", "null"], format: "date-time" },
-    suspensionReason: { type: ["string", "null"] },
+    suspensionReason: {
+      type: ["string", "null"],
+      description:
+        "Stable reason code recorded when the seller was suspended (see the seller.suspend allowlist); null while active. The optional note is kept on the audit record only."
+    },
     createdAt: { type: "string", format: "date-time" },
     updatedAt: { type: "string", format: "date-time" }
   }
@@ -473,10 +530,44 @@ const ifMatchParameter: Record<string, unknown> = {
   schema: { type: "string", pattern: '^"?[1-9][0-9]*"?$' }
 };
 
+/**
+ * Privileged-mutation reason fields. Every privileged mutation requires a
+ * stable `reasonCode` from the operation allowlist and accepts an optional
+ * bounded `reasonNote`; both are persisted on the audit record (the note
+ * redacted) and never on the resource itself. A missing or invalid code is
+ * rejected with 400 VALIDATION_FAILED before any state change.
+ */
+function reasonCodeProperty(operation: PrivilegedOperation): SchemaObject {
+  return {
+    type: "string",
+    enum: [...PRIVILEGED_REASON_CODES[operation]],
+    description: `Stable reason code for ${operation}. Required. The catch-all code "other" also requires a reasonNote.`
+  };
+}
+
+const reasonNoteProperty: SchemaObject = {
+  type: ["string", "null"],
+  maxLength: MAX_REASON_NOTE_LENGTH,
+  description:
+    "Optional note explaining the action. Length-limited and redacted before it is persisted or exposed in audit records."
+};
+
+function reasonRequest(operation: PrivilegedOperation): SchemaObject {
+  return {
+    type: "object",
+    required: ["reasonCode"],
+    properties: {
+      reasonCode: reasonCodeProperty(operation),
+      reasonNote: reasonNoteProperty
+    }
+  };
+}
+
 const updateResourceRequest: SchemaObject = {
   type: "object",
   description:
-    "Partial resource fields to update, plus the optimistic-concurrency precondition. Every field except version is optional; version is the expected current resource version and is required unless If-Match is sent.",
+    "Partial resource fields to update, plus the optimistic-concurrency precondition and the privileged-mutation reason. reasonCode is required; version is the expected current resource version and is required unless If-Match is sent.",
+  required: ["reasonCode"],
   properties: {
     ...(resource.properties as Record<string, unknown>),
     version: {
@@ -484,19 +575,23 @@ const updateResourceRequest: SchemaObject = {
       minimum: 1,
       description:
         "Expected current resource version. Required unless the If-Match header is sent; the header wins when both are sent."
-    }
+    },
+    reasonCode: reasonCodeProperty("resource.update"),
+    reasonNote: reasonNoteProperty
   }
 };
 
 const rollbackResourceRequest: SchemaObject = {
   type: "object",
-  required: ["version"],
+  required: ["version", "reasonCode"],
   properties: {
     version: {
       type: "integer",
       minimum: 1,
       description: "Historical version number to roll back to."
-    }
+    },
+    reasonCode: reasonCodeProperty("resource.rollback"),
+    reasonNote: reasonNoteProperty
   }
 };
 
@@ -1217,7 +1312,8 @@ export const apiRouteContracts: RouteContract[] = [
     method: "get",
     path: "/health",
     operationId: "getHealth",
-    summary: "Liveness probe — returns 200 while the process is running. Performs no I/O.",
+    summary:
+      "Liveness probe — returns 200 while the process is running, with public build and revision metadata. Performs no I/O.",
     tags: ["metadata"],
     response: livenessResponse
   },
@@ -1235,9 +1331,9 @@ export const apiRouteContracts: RouteContract[] = [
     method: "get",
     path: "/version",
     operationId: "getVersion",
-    summary: "Return backend version and environment.",
+    summary: "Return backend version, public build and revision metadata, and environment.",
     tags: ["metadata"],
-    response: jsonObject
+    response: versionResponse
   },
   {
     method: "get",
@@ -1580,7 +1676,7 @@ export const apiRouteContracts: RouteContract[] = [
     path: "/v1/resources/{id}",
     operationId: "updateResource",
     summary:
-      "Update mutable paid resource fields. Requires an optimistic-concurrency precondition: the version read, in the If-Match header or the version body field. A stale version returns 409 RESOURCE_VERSION_CONFLICT.",
+      "Update mutable paid resource fields. Requires an optimistic-concurrency precondition (the version read, in the If-Match header or the version body field; a stale version returns 409 RESOURCE_VERSION_CONFLICT) and a privileged-mutation reasonCode.",
     tags: ["resources"],
     parameters: [ifMatchParameter],
     versionConflict: true,
@@ -1592,10 +1688,12 @@ export const apiRouteContracts: RouteContract[] = [
     path: "/v1/resources/{id}",
     operationId: "deleteResource",
     summary:
-      "Deactivate a paid resource. Requires an optimistic-concurrency precondition: the version read, in the If-Match header. A stale version returns 409 RESOURCE_VERSION_CONFLICT.",
+      "Soft-delete a paid resource. Requires an optimistic-concurrency precondition (the version read, in the If-Match header; a stale version returns 409 RESOURCE_VERSION_CONFLICT) and a privileged-mutation reasonCode, in the JSON body or the x-reason-code header.",
     tags: ["resources"],
     parameters: [ifMatchParameter],
     versionConflict: true,
+    requestBody: reasonRequest("resource.soft_delete"),
+    requestBodyRequired: false,
     response: resource
   },
   {
@@ -1621,12 +1719,25 @@ export const apiRouteContracts: RouteContract[] = [
     path: "/v1/resources/{id}/rollback",
     operationId: "rollbackResource",
     summary:
-      "Roll back a resource to a historical version, creating a new immutable version. Requires an optimistic-concurrency precondition: the version read, in the If-Match header. A stale version returns 409 RESOURCE_VERSION_CONFLICT.",
+      "Roll back a resource to a historical version, creating a new immutable version. Requires an optimistic-concurrency precondition (the version read, in the If-Match header; a stale version returns 409 RESOURCE_VERSION_CONFLICT) and a privileged-mutation reasonCode.",
     tags: ["resources"],
     parameters: [ifMatchParameter],
     versionConflict: true,
     requestBody: rollbackResourceRequest,
     response: rollbackResourceResponse
+  },
+  {
+    method: "post",
+    path: "/v1/resources/{id}/restore",
+    operationId: "restoreResource",
+    summary:
+      "Restore a soft-deleted resource within its restoration window. Requires an optimistic-concurrency precondition (the version read, in the If-Match header; a stale version returns 409 RESOURCE_VERSION_CONFLICT) and a privileged-mutation reasonCode, in the JSON body or the x-reason-code header.",
+    tags: ["resources"],
+    parameters: [ifMatchParameter],
+    versionConflict: true,
+    requestBody: reasonRequest("resource.restore"),
+    requestBodyRequired: false,
+    response: resource
   },
   {
     method: "get",
@@ -2068,6 +2179,26 @@ export function renderOpenApiMarkdown(spec: ReturnType<typeof buildOpenApiSpec> 
     `- Core package: \`@x402/core@${releaseInfo?.x402PackageVersion ?? "2.28.0"}\``,
     `- Supported schemes: \`exact\`, \`upto\``,
     `- Supported networks: \`stellar:testnet\`, \`stellar:pubnet\``,
+    "",
+    "## Build and revision metadata",
+    "",
+    "`GET /health` and `GET /version` carry public, stable build and revision metadata so " +
+      "clients and operators can detect mixed or incompatible replicas. The same build always " +
+      "reports the same values:",
+    "",
+    '- `commit` — source commit the build was produced from (hex object id), or `"unknown"`.',
+    "- `build` — deterministic build identifier derived from the API version and commit " +
+      '(for example `"0.1.0+000ec312cbd7"`), or `"unknown"` when the commit is unknown.',
+    '- `openApiRevision` — `"sha256:<hex>"` revision of the canonical OpenAPI document the ' +
+      'process serves, or `"unknown"` if it cannot be computed.',
+    '- `runtimeCapabilityRevision` — `"sha256:<hex>"` revision of the sorted runtime ' +
+      'capability set (registered scheme/network pairs) in the process, or `"unknown"` ' +
+      "before the capability registry is built.",
+    "",
+    "These fields are public and stable: they never contain host paths, secrets, or " +
+      "environment values, and revisions are one-way hashes. Metadata generation performs " +
+      "no I/O and is fail-closed — a field that cannot be determined is reported as " +
+      '`"unknown"` and never affects the `/health` liveness result.',
     "",
     "## Endpoints",
     "",

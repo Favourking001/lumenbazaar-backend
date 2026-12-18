@@ -184,7 +184,8 @@ describe("seller domain verification expiry and renewal", () => {
     const resource = await resourceService.createResource(resourceInput(seller.id));
     const updated = await resourceService.updateResource(resource.id, {
       name: "Paid Forecast API",
-      version: 1
+      version: 1,
+      reasonCode: "metadata_update"
     });
     expect(updated.version).toBe(2);
 
@@ -194,12 +195,20 @@ describe("seller domain verification expiry and renewal", () => {
       details: { mutation: "resource.create", state: "expired" }
     });
     await expect(
-      resourceService.updateResource(resource.id, { name: "Stale", version: 2 })
+      resourceService.updateResource(resource.id, {
+        name: "Stale",
+        version: 2,
+        reasonCode: "metadata_update"
+      })
     ).rejects.toMatchObject({
       code: "SELLER_DOMAIN_UNVERIFIED",
       details: { mutation: "resource.update" }
     });
-    await expect(resourceService.rollbackResource(resource.id, 1)).rejects.toMatchObject({
+    await expect(
+      resourceService.rollbackResource(resource.id, 1, undefined, {
+        reason: { reasonCode: "seller_request" }
+      })
+    ).rejects.toMatchObject({
       code: "SELLER_DOMAIN_UNVERIFIED",
       details: { mutation: "resource.rollback" }
     });
@@ -223,7 +232,11 @@ describe("seller domain verification expiry and renewal", () => {
       code: "SELLER_DOMAIN_UNVERIFIED"
     });
     await expect(
-      resourceService.updateResource(resource.id, { name: "Still allowed", version: 1 })
+      resourceService.updateResource(resource.id, {
+        name: "Still allowed",
+        version: 1,
+        reasonCode: "metadata_update"
+      })
     ).resolves.toMatchObject({ name: "Still allowed" });
     await expect(
       service.requireCurrentDomainVerification(seller.id, "resource.delete")

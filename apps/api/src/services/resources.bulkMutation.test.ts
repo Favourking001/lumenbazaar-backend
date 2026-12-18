@@ -202,7 +202,10 @@ describe("bulk resource mutations", () => {
     const { resourceService, seller, context } = await setup();
     const live = await resourceService.createResource(resourceInput(seller.id, "Live"));
     const deleted = await resourceService.createResource(resourceInput(seller.id, "Deleted"));
-    await resourceService.deleteResource(deleted.id, context, { expectedVersion: 1 });
+    await resourceService.deleteResource(deleted.id, context, {
+      expectedVersion: 1,
+      reason: { reasonCode: "seller_request" }
+    });
 
     await expect(
       resourceService.bulkMutateResources(

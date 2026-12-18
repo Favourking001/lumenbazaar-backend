@@ -288,11 +288,17 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
   const receiptService =
     options.receiptService ?? new ReceiptService({ receiptStore: paymentPersistence.receiptStore });
 
+  // Declared before the metadata routes so health responses can report the
+  // runtime capability revision; populated below (injected registry, or
+  // built in onReady). Until then the revision is reported as "unknown".
+  let capRegistry: CapabilityRegistry | undefined = options.capabilityRegistry;
+
   registerMetadataRoutes(app, {
     config,
     metrics: metricsService,
     readiness: readinessService,
-    operationalMetrics
+    operationalMetrics,
+    capabilities: () => capRegistry?.getSupportedSchemes()
   });
   const verificationService =
     options.verificationService ??
@@ -337,7 +343,18 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
     });
   const discoveryService =
     options.discoveryService ??
-    new DiscoveryService(resourceService, (sellerId) => sellerService.getSellerStatus(sellerId));
+    new DiscoveryService(
+      resourceService,
+      (sellerId) => sellerService.getSellerStatus(sellerId),
+      // Versioned discovery cache (issue #152), enabled only when both
+      // services come from catalog persistence: then resource mutations and
+      // seller status changes advance the same catalog version the cache
+      // keys embed. With injected services that sharing is not guaranteed,
+      // so browse stays uncached rather than risk serving stale results.
+      options.resourceService === undefined && options.sellerService === undefined
+        ? { cacheStore: catalogPersistence.discoveryCacheStore }
+        : undefined
+    );
   const searchService =
     options.searchService ??
     new SearchService(
@@ -348,8 +365,8 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
     );
   // ── Capability registry ──────────────────────────────────────────────────────
   // Built asynchronously in onReady so adapter startup checks complete before
-  // traffic is accepted. Tests may inject a pre-built registry via options.
-  let capRegistry: CapabilityRegistry | undefined = options.capabilityRegistry;
+  // traffic is accepted. Tests may inject a pre-built registry via options
+  // (assigned to capRegistry above, before the metadata routes).
 
   // When no pre-built registry is provided, construct one in onReady.
   if (capRegistry === undefined) {
