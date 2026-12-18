@@ -33,6 +33,26 @@ export const defaultJobOptions: JobsOptions = {
   removeOnFail: false
 };
 
+/**
+ * Default aggregate retry budget across all chained jobs (root, child, retry,
+ * and recovery) sharing a single workflow lineage.
+ */
+export const defaultLineageRetryBudget = 12;
+
+export function resolveLineageRetryBudget(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.WORKER_LINEAGE_RETRY_BUDGET?.trim();
+  if (raw === undefined || raw.length === 0) {
+    return defaultLineageRetryBudget;
+  }
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 1000) {
+    throw new Error(
+      `WORKER_LINEAGE_RETRY_BUDGET must be an integer between 1 and 1000. Got: "${raw}"`
+    );
+  }
+  return parsed;
+}
+
 export function createBullMqConnection(config: AppConfig) {
   return new Redis(config.redisUrl, {
     maxRetriesPerRequest: null
