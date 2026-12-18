@@ -6,6 +6,7 @@ import Fastify from "fastify";
 import {
   type AppConfig,
   CompiledSchemaCache,
+  type SignedCursorCodec,
   getReleaseCommit,
   listConfiguredNetworks,
   loadConfig,
@@ -26,6 +27,7 @@ import {
   type SecretProviderStartupReport
 } from "@lumenbazaar/stellar-payments";
 
+import { createApiCursorCodec } from "./http/cursors.js";
 import { registerErrorHandling } from "./http/errors.js";
 import { createRequestContext, runWithRequestContext } from "./http/requestContext.js";
 import { registerRateLimitHook } from "./http/rateLimit.js";
@@ -134,6 +136,7 @@ export type BuildApiAppOptions = {
   streamAccessService?: StreamAccessService;
   receiptStatusStreamService?: ReceiptStatusStreamService;
   eventStreamTuning?: EventStreamTuning;
+  cursorCodec?: SignedCursorCodec;
 };
 
 export function buildApiApp(options: BuildApiAppOptions = {}) {
@@ -478,7 +481,14 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
       return resource?.sellerId;
     }
   });
-  registerSellerRoutes(app, { sellerService, sellerApiKeyService, sellerApiKeyUsageService });
+  const cursorCodec = options.cursorCodec ?? createApiCursorCodec();
+
+  registerSellerRoutes(app, {
+    sellerService,
+    sellerApiKeyService,
+    sellerApiKeyUsageService,
+    cursorCodec
+  });
   registerWebhookRoutes(app, {
     ...(options.webhookService === undefined ? {} : { webhookService: options.webhookService }),
     resolveSellerStatus: (sellerId) => sellerService.getSellerStatus(sellerId)
@@ -497,13 +507,15 @@ export function buildApiApp(options: BuildApiAppOptions = {}) {
   registerResourceRoutes(app, {
     resourceService,
     moderationAppealService,
-    reviewerToken: config.moderation.reviewerToken
+    reviewerToken: config.moderation.reviewerToken,
+    cursorCodec
   });
   registerDiscoveryRoutes(app, {
     catalogValidationService,
     catalogService,
     discoveryService,
-    searchService
+    searchService,
+    cursorCodec
   });
   registerConformanceRoutes(app, {
     conformanceService

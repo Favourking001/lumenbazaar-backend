@@ -4,12 +4,15 @@ import { type FastifyInstance, type FastifyRequest } from "fastify";
 import { z } from "zod";
 
 import {
+  type CursorBindingContext,
   LumenError,
   type PrivilegedReasonInput,
-  type SellerApiKeyPrincipal
+  type SellerApiKeyPrincipal,
+  type SignedCursorCodec
 } from "@lumenbazaar/shared";
 
 import { applyPrivateNoStore, sendConditionalGet } from "../http/conditional.js";
+import { createApiCursorCodec, sealRouteCursor, unsealRouteCursor } from "../http/cursors.js";
 import { getFullRequestUrl, setLinkHeader } from "../http/linkHeaders.js";
 import { parseBody, parseIfMatchHeader, parseParams, parseQuery } from "../http/validation.js";
 import {
@@ -29,18 +32,46 @@ export type ResourceRouteOptions = {
    * closed, and a seller API key never substitutes for it.
    */
   reviewerToken?: string | undefined;
+  cursorCodec?: SignedCursorCodec;
 };
 
 export function registerResourceRoutes(app: FastifyInstance, options: ResourceRouteOptions) {
+  const cursorCodec = options.cursorCodec ?? createApiCursorCodec();
+
   app.get("/v1/resources", async (request, reply) => {
-    const result = await options.resourceService.listResources(request.query);
+    const rawQuery =
+      request.query !== null && typeof request.query === "object" && !Array.isArray(request.query)
+        ? (request.query as Record<string, unknown>)
+        : {};
+    const binding: CursorBindingContext = {
+      endpoint: "/v1/resources",
+      filters: {
+        sellerId: rawQuery.sellerId,
+        network: rawQuery.network,
+        asset: rawQuery.asset,
+        type: rawQuery.type,
+        status: rawQuery.status,
+        minPrice: rawQuery.minPrice,
+        maxPrice: rawQuery.maxPrice,
+        extension: rawQuery.extension
+      },
+      sort: "createdAt:asc,id:asc"
+    };
+    const innerCursor = unsealRouteCursor(cursorCodec, rawQuery.cursor, binding);
+    const serviceInput =
+      innerCursor === undefined ? rawQuery : { ...rawQuery, cursor: innerCursor };
+    const result = await options.resourceService.listResources(serviceInput);
+    const response = {
+      ...result,
+      nextCursor: sealRouteCursor(cursorCodec, result.nextCursor, binding)
+    };
     // Set RFC 5988 Link header for cursor-based pagination
     setLinkHeader(reply, {
       requestUrl: getFullRequestUrl(request),
-      nextCursor: result.nextCursor,
+      nextCursor: response.nextCursor,
       previousCursor: null // listResources doesn't track previousCursor yet
     });
-    return sendConditionalGet(request, reply, result);
+    return sendConditionalGet(request, reply, response);
   });
 
   app.post("/v1/resources", async (request) =>
