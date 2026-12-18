@@ -23,7 +23,7 @@ import { z } from "zod";
 // Version Constants
 // ============================================================================
 
-export const JOB_SCHEMA_VERSION = "1.0.0";
+export const JOB_SCHEMA_VERSION = "1.1.0";
 
 // Schema IDs for each job type
 export const schemaIds = {
@@ -223,6 +223,12 @@ export const schemaRegistry = {
 /**
  * Job payload envelope that wraps all job data with versioning information.
  * Every job in the queue contains this envelope.
+ *
+ * Lineage tracking fields:
+ * - lineageId: Opaque UUID identifying a workflow. Same across all parent/child/retry jobs.
+ *   Enables operators to follow payment or catalog workflows. Absent in jobs enqueued before feature.
+ * - parentJobId: BullMQ job ID of immediate parent (for child/retry jobs only).
+ *   Prevents unbounded ancestry chains. Omitted for root jobs.
  */
 export const jobEnvelopeSchema = z.object({
   schemaVersion: z.string().describe("Semantic version of the payload schema"),
@@ -232,7 +238,9 @@ export const jobEnvelopeSchema = z.object({
   payload: z
     .record(z.string(), z.unknown())
     .describe("Job payload (validated against schemaId schema)"),
-  traceparent: z.string().optional().describe("W3C Trace Context for distributed tracing")
+  traceparent: z.string().optional().describe("W3C Trace Context for distributed tracing"),
+  lineageId: z.string().optional().describe("Opaque workflow lineage ID (UUID). Same across all jobs in workflow."),
+  parentJobId: z.string().max(128).optional().describe("BullMQ job ID of immediate parent (child/retry jobs only)")
 });
 
 export type JobEnvelope = z.infer<typeof jobEnvelopeSchema>;
@@ -286,6 +294,7 @@ export enum QuarantineReason {
 /**
  * Quarantine job data structure.
  * Sent to dead-letter queue when validation fails.
+ * Preserves lineage context for correlation during investigation.
  */
 export const quarantineJobDataSchema = z.object({
   sourceJobId: z.string().describe("Original job ID"),
@@ -305,7 +314,9 @@ export const quarantineJobDataSchema = z.object({
     .optional()
     .describe("Zod validation errors if applicable"),
   timestamp: z.string().datetime().describe("ISO 8601 timestamp when quarantined"),
-  traceparent: z.string().optional().describe("W3C Trace Context for correlation")
+  traceparent: z.string().optional().describe("W3C Trace Context for correlation"),
+  lineageId: z.string().optional().describe("Workflow lineage ID for correlation"),
+  parentJobId: z.string().optional().describe("Parent job ID for correlation")
 });
 
 export type QuarantineJobData = z.infer<typeof quarantineJobDataSchema>;

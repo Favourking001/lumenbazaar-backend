@@ -1,6 +1,12 @@
 import { type Queue } from "bullmq";
 
-import { getTraceparent, type AppConfig, createJobEnvelope, schemaIds } from "@lumenbazaar/shared";
+import {
+  getTraceparent,
+  getLineageId,
+  type AppConfig,
+  createJobEnvelope,
+  schemaIds
+} from "@lumenbazaar/shared";
 import { settlementReconciliationJobId } from "@lumenbazaar/stellar-payments";
 
 import { createBullMqQueue, queueNames } from "./queues.js";
@@ -12,12 +18,32 @@ import { type ReceiptFinalizerJobData } from "./workers/receiptFinalizer.js";
 import { type StalePaymentCleanupJobData } from "./workers/stalePaymentCleanup.js";
 import { type WebhookDeliveryJobInput } from "./workers/webhookDelivery.js";
 
+/**
+ * Create a job envelope with traceparent and lineage context.
+ * Automatically captures lineageId from async context if available.
+ *
+ * @param payload - Job payload to wrap
+ * @param schemaId - Unique identifier for job type
+ * @param lineageId - Optional explicit lineage ID (overrides context if provided)
+ * @param parentJobId - Optional parent job ID for child/retry jobs
+ * @returns Complete envelope ready for enqueue
+ */
 function createEnvelopeWithTraceparent<T extends { schemaId?: string; schemaVersion?: string }>(
   payload: T,
-  schemaId: string
+  schemaId: string,
+  lineageId?: string,
+  parentJobId?: string
 ): Record<string, unknown> {
   const traceparent = getTraceparent();
-  const envelope = createJobEnvelope(schemaId as any, payload as any, traceparent);
+  // If lineageId not explicitly provided, check async context
+  const contextLineageId = lineageId ?? getLineageId();
+  const envelope = createJobEnvelope(
+    schemaId as any,
+    payload as any,
+    traceparent,
+    contextLineageId,
+    parentJobId
+  );
   return envelope;
 }
 
@@ -50,9 +76,24 @@ export function createJobQueues(config: AppConfig): JobQueues {
 export async function enqueueSettlementConfirmation(
   queue: Queue,
   data: SettlementConfirmationJobData,
-  { delayMs = 5000, maxAttempts = 8 } = {}
+  {
+    delayMs = 5000,
+    maxAttempts = 8,
+    lineageId,
+    parentJobId
+  }: {
+    delayMs?: number;
+    maxAttempts?: number;
+    lineageId?: string;
+    parentJobId?: string;
+  } = {}
 ) {
-  const envelope = createEnvelopeWithTraceparent(data, schemaIds.settlementConfirmation);
+  const envelope = createEnvelopeWithTraceparent(
+    data,
+    schemaIds.settlementConfirmation,
+    lineageId,
+    parentJobId
+  );
   return queue.add("settlement-confirmation", envelope, {
     jobId: settlementReconciliationJobId(data.paymentAttemptId),
     delay: delayMs,
@@ -73,15 +114,24 @@ export async function enqueueResourceIndexing(
     delayMs = 1000,
     maxAttempts = 5,
     jobId,
-    removeOnComplete = true
+    removeOnComplete = true,
+    lineageId,
+    parentJobId
   }: {
     delayMs?: number;
     maxAttempts?: number;
     jobId?: string;
     removeOnComplete?: boolean | number;
+    lineageId?: string;
+    parentJobId?: string;
   } = {}
 ) {
-  const envelope = createEnvelopeWithTraceparent(data, schemaIds.resourceIndexing);
+  const envelope = createEnvelopeWithTraceparent(
+    data,
+    schemaIds.resourceIndexing,
+    lineageId,
+    parentJobId
+  );
   return queue.add("resource-indexing", envelope, {
     ...(jobId === undefined ? {} : { jobId }),
     attempts: maxAttempts,
@@ -101,15 +151,24 @@ export async function enqueueSearchSync(
     delayMs = 1000,
     maxAttempts = 3,
     jobId,
-    removeOnComplete = true
+    removeOnComplete = true,
+    lineageId,
+    parentJobId
   }: {
     delayMs?: number;
     maxAttempts?: number;
     jobId?: string;
     removeOnComplete?: boolean | number;
+    lineageId?: string;
+    parentJobId?: string;
   } = {}
 ) {
-  const envelope = createEnvelopeWithTraceparent(data, schemaIds.searchSync);
+  const envelope = createEnvelopeWithTraceparent(
+    data,
+    schemaIds.searchSync,
+    lineageId,
+    parentJobId
+  );
   return queue.add("search-sync", envelope, {
     ...(jobId === undefined ? {} : { jobId }),
     attempts: maxAttempts,
@@ -129,7 +188,19 @@ export async function enqueueSearchSync(
  */
 export async function enqueueSearchDriftScan(
   queue: Queue,
-  { network, batchSize, scanId }: { network?: string; batchSize?: number; scanId?: string } = {}
+  {
+    network,
+    batchSize,
+    scanId,
+    lineageId,
+    parentJobId
+  }: {
+    network?: string;
+    batchSize?: number;
+    scanId?: string;
+    lineageId?: string;
+    parentJobId?: string;
+  } = {}
 ) {
   return enqueueSearchSync(
     queue,
@@ -141,7 +212,9 @@ export async function enqueueSearchDriftScan(
     },
     {
       ...(scanId === undefined ? {} : { jobId: `search-drift-scan-${scanId}` }),
-      removeOnComplete: 1000
+      removeOnComplete: 1000,
+      lineageId,
+      parentJobId
     }
   );
 }
@@ -149,9 +222,24 @@ export async function enqueueSearchDriftScan(
 export async function enqueueNetworkHealth(
   queue: Queue,
   data: NetworkHealthJobData,
-  { delayMs = 30000, maxAttempts = 3 } = {}
+  {
+    delayMs = 30000,
+    maxAttempts = 3,
+    lineageId,
+    parentJobId
+  }: {
+    delayMs?: number;
+    maxAttempts?: number;
+    lineageId?: string;
+    parentJobId?: string;
+  } = {}
 ) {
-  const envelope = createEnvelopeWithTraceparent(data, schemaIds.networkHealth);
+  const envelope = createEnvelopeWithTraceparent(
+    data,
+    schemaIds.networkHealth,
+    lineageId,
+    parentJobId
+  );
   return queue.add("network-health", envelope, {
     attempts: maxAttempts,
     backoff: {
@@ -166,9 +254,24 @@ export async function enqueueNetworkHealth(
 export async function enqueueReceiptFinalizer(
   queue: Queue,
   data: ReceiptFinalizerJobData,
-  { delayMs = 10000, maxAttempts = 3 } = {}
+  {
+    delayMs = 10000,
+    maxAttempts = 3,
+    lineageId,
+    parentJobId
+  }: {
+    delayMs?: number;
+    maxAttempts?: number;
+    lineageId?: string;
+    parentJobId?: string;
+  } = {}
 ) {
-  const envelope = createEnvelopeWithTraceparent(data, schemaIds.receiptFinalizer);
+  const envelope = createEnvelopeWithTraceparent(
+    data,
+    schemaIds.receiptFinalizer,
+    lineageId,
+    parentJobId
+  );
   return queue.add("receipt-finalizer", envelope, {
     attempts: maxAttempts,
     backoff: {
@@ -183,9 +286,24 @@ export async function enqueueReceiptFinalizer(
 export async function enqueueStalePaymentCleanup(
   queue: Queue,
   data: StalePaymentCleanupJobData,
-  { delayMs = 60000, maxAttempts = 2 } = {}
+  {
+    delayMs = 60000,
+    maxAttempts = 2,
+    lineageId,
+    parentJobId
+  }: {
+    delayMs?: number;
+    maxAttempts?: number;
+    lineageId?: string;
+    parentJobId?: string;
+  } = {}
 ) {
-  const envelope = createEnvelopeWithTraceparent(data, schemaIds.stalePaymentCleanup);
+  const envelope = createEnvelopeWithTraceparent(
+    data,
+    schemaIds.stalePaymentCleanup,
+    lineageId,
+    parentJobId
+  );
   return queue.add("stale-payment-cleanup", envelope, {
     attempts: maxAttempts,
     backoff: {
@@ -200,12 +318,27 @@ export async function enqueueStalePaymentCleanup(
 export async function enqueueWebhookDelivery(
   queue: Queue,
   data: WebhookDeliveryJobInput,
-  { delayMs = 0, maxAttempts = 5 } = {}
+  {
+    delayMs = 0,
+    maxAttempts = 5,
+    lineageId,
+    parentJobId
+  }: {
+    delayMs?: number;
+    maxAttempts?: number;
+    lineageId?: string;
+    parentJobId?: string;
+  } = {}
 ) {
   // Use stable job ID based on eventId + endpointId for idempotency
   const jobId = `${data.eventId}:${data.endpointId}:attempt-${data.attemptNumber}`;
 
-  const envelope = createEnvelopeWithTraceparent(data, schemaIds.webhookDelivery);
+  const envelope = createEnvelopeWithTraceparent(
+    data,
+    schemaIds.webhookDelivery,
+    lineageId,
+    parentJobId
+  );
   return queue.add("webhook-delivery", envelope, {
     jobId,
     delay: delayMs,

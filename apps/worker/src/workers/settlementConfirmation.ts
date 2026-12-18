@@ -386,6 +386,10 @@ export async function resumePendingSettlements(
   });
 
   for (const attempt of attempts) {
+    // Reuse settlement's correlationId as lineageId for recovery jobs
+    // This maintains continuity with original workflow even after restart
+    const lineageId = attempt.correlationId;
+
     await enqueueSettlementConfirmation(queue, {
       correlationId: attempt.correlationId,
       paymentAttemptId: attempt.id,
@@ -398,6 +402,8 @@ export async function resumePendingSettlements(
               ? {}
               : { transactionHash: attempt.settlement.transactionHash })
           })
+    }, {
+      lineageId
     });
   }
 
