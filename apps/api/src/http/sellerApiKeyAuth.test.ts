@@ -39,8 +39,21 @@ function buildAuthApp(
     scopes: request.sellerApiKeyPrincipal?.scopes
   }));
   app.patch("/v1/resources/:id", async () => ({ accepted: true }));
+  app.get("/v1/resources/:id/versions", async () => ({ accepted: true }));
+  app.post("/v1/resources/:id/restore", async () => ({ accepted: true }));
   app.get("/v1/sellers/:sellerId", async () => ({ accepted: true }));
+  app.get("/v1/sellers/:sellerId/resources", async () => ({ accepted: true }));
+  app.post("/v1/sellers/:sellerId/api-keys", async () => ({ accepted: true }));
+  app.post("/v1/sellers/:sellerId/api-keys/:keyId/rotate", async () => ({ accepted: true }));
   app.delete("/v1/sellers/:sellerId/api-keys/:keyId", async () => ({ accepted: true }));
+  app.get("/v1/sellers/:sellerId/webhooks", async () => ({ accepted: true }));
+  app.post("/v1/sellers/:sellerId/webhooks", async () => ({ accepted: true }));
+  app.delete("/v1/sellers/:sellerId/webhooks/:endpointId", async () => ({ accepted: true }));
+  app.post("/v1/sellers/:sellerId/stream-access", async () => ({ accepted: true }));
+  app.get("/v1/payment-sessions/:sessionId", async () => ({ accepted: true }));
+  app.post("/v1/payment-sessions", async () => ({ accepted: true }));
+  app.post("/v1/payment-sessions/:sessionId/settle", async () => ({ accepted: true }));
+  app.get("/v1/receipts/:receiptId", async () => ({ accepted: true }));
   app.get("/unauthenticated", async () => ({ accepted: true }));
   return app;
 }
@@ -223,6 +236,185 @@ describe("seller API key authentication", () => {
       ok: false,
       error: { code: "SELLER_SUSPENDED" }
     });
+    await app.close();
+  });
+
+  it("enforces every scope boundary at seller-facing routes", async () => {
+    const service = new SellerApiKeyService(new InMemorySellerApiKeyStore());
+    const app = buildAuthApp(service, { resolveResourceSeller: async () => "seller_one" });
+
+    const boundaries: Array<{
+      scopes: SellerApiKeyScope[];
+      method: "GET" | "POST" | "DELETE";
+      url: string;
+      requiredScope: SellerApiKeyScope;
+    }> = [
+      {
+        scopes: ["seller:read"],
+        method: "GET",
+        url: "/v1/resources/resource_one/versions",
+        requiredScope: "resources:read"
+      },
+      {
+        scopes: ["resources:read"],
+        method: "POST",
+        url: "/v1/resources/resource_one/restore",
+        requiredScope: "resources:write"
+      },
+      {
+        scopes: ["seller:read"],
+        method: "GET",
+        url: "/v1/sellers/seller_one/resources",
+        requiredScope: "resources:read"
+      },
+      {
+        scopes: ["resources:read"],
+        method: "GET",
+        url: "/v1/sellers/seller_one",
+        requiredScope: "seller:read"
+      },
+      {
+        scopes: ["seller:read"],
+        method: "DELETE",
+        url: "/v1/sellers/seller_one/api-keys/apikey_one",
+        requiredScope: "seller:write"
+      },
+      {
+        // Legacy seller scopes no longer cover webhook management.
+        scopes: ["seller:read", "seller:write"],
+        method: "GET",
+        url: "/v1/sellers/seller_one/webhooks",
+        requiredScope: "webhooks:manage"
+      },
+      {
+        scopes: ["seller:write"],
+        method: "POST",
+        url: "/v1/sellers/seller_one/webhooks",
+        requiredScope: "webhooks:manage"
+      },
+      {
+        scopes: ["seller:write"],
+        method: "DELETE",
+        url: "/v1/sellers/seller_one/webhooks/endpoint_one",
+        requiredScope: "webhooks:manage"
+      },
+      {
+        scopes: ["seller:read"],
+        method: "GET",
+        url: "/v1/payment-sessions/session_one",
+        requiredScope: "payments:read"
+      },
+      {
+        scopes: ["seller:read"],
+        method: "GET",
+        url: "/v1/receipts/receipt_one",
+        requiredScope: "payments:read"
+      },
+      {
+        scopes: ["seller:write"],
+        method: "POST",
+        url: "/v1/sellers/seller_one/stream-access",
+        requiredScope: "payments:read"
+      },
+      {
+        // No scope grants payment writes, even payments:read.
+        scopes: ["payments:read"],
+        method: "POST",
+        url: "/v1/payment-sessions/session_one/settle",
+        requiredScope: "payments:read"
+      },
+      {
+        scopes: ["payments:read"],
+        method: "POST",
+        url: "/v1/payment-sessions",
+        requiredScope: "payments:read"
+      }
+    ];
+
+    for (const boundary of boundaries) {
+      const { key } = await issueKey(service, "seller_one", boundary.scopes);
+      const denied = await app.inject({
+        method: boundary.method,
+        url: boundary.url,
+        headers: { "x-api-key": key },
+        payload: {}
+      });
+      expect(denied.statusCode, `${boundary.method} ${boundary.url}`).toBe(403);
+      expect(denied.json()).toMatchObject({
+        ok: false,
+        error: {
+          code: "FORBIDDEN",
+          details: { requiredScope: boundary.requiredScope, grantedScopes: boundary.scopes }
+        }
+      });
+    }
+    await app.close();
+  });
+
+  it("allows keys holding the dedicated payment-read and webhook scopes", async () => {
+    const service = new SellerApiKeyService(new InMemorySellerApiKeyStore());
+    const app = buildAuthApp(service);
+    const { key } = await issueKey(service, "seller_one", ["payments:read", "webhooks:manage"]);
+
+    for (const [method, url] of [
+      ["GET", "/v1/payment-sessions/session_one"],
+      ["GET", "/v1/receipts/receipt_one"],
+      ["POST", "/v1/sellers/seller_one/stream-access"],
+      ["GET", "/v1/sellers/seller_one/webhooks"],
+      ["POST", "/v1/sellers/seller_one/webhooks"],
+      ["DELETE", "/v1/sellers/seller_one/webhooks/endpoint_one"]
+    ] as const) {
+      const response = await app.inject({
+        method,
+        url,
+        headers: { "x-api-key": key },
+        payload: {}
+      });
+      expect(response.statusCode, `${method} ${url}`).toBe(200);
+    }
+    await app.close();
+  });
+
+  it("rejects privilege-escalating scope grants on issue and rotate", async () => {
+    const service = new SellerApiKeyService(new InMemorySellerApiKeyStore());
+    const app = buildAuthApp(service);
+    const { key, apiKey } = await issueKey(service, "seller_one", ["seller:write"]);
+
+    const escalatingCreate = await app.inject({
+      method: "POST",
+      url: "/v1/sellers/seller_one/api-keys",
+      headers: { "x-api-key": key },
+      payload: { name: "escalated", scopes: ["seller:write", "webhooks:manage"] }
+    });
+    expect(escalatingCreate.statusCode).toBe(403);
+    expect(escalatingCreate.json()).toMatchObject({
+      ok: false,
+      error: { code: "FORBIDDEN", details: { grantedScopes: ["seller:write"] } }
+    });
+
+    const unknownScope = await app.inject({
+      method: "POST",
+      url: "/v1/sellers/seller_one/api-keys",
+      headers: { "x-api-key": key },
+      payload: { name: "escalated", scopes: ["admin:*"] }
+    });
+    expect(unknownScope.statusCode).toBe(403);
+
+    const escalatingRotate = await app.inject({
+      method: "POST",
+      url: `/v1/sellers/seller_one/api-keys/${apiKey.id}/rotate`,
+      headers: { "x-api-key": key },
+      payload: { scopes: ["payments:read"] }
+    });
+    expect(escalatingRotate.statusCode).toBe(403);
+
+    const subsetCreate = await app.inject({
+      method: "POST",
+      url: "/v1/sellers/seller_one/api-keys",
+      headers: { "x-api-key": key },
+      payload: { name: "subset", scopes: ["seller:write"] }
+    });
+    expect(subsetCreate.statusCode).toBe(200);
     await app.close();
   });
 

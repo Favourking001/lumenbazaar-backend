@@ -1,6 +1,7 @@
 import { getTraceparent } from "@lumenbazaar/shared";
 
 import { BackendError } from "./errors.js";
+import { isTimeoutError } from "./metrics.js";
 import { type McpToolCapabilities } from "./tools.js";
 
 /**
@@ -140,7 +141,10 @@ export class BackendClient {
         headers,
         signal: AbortSignal.timeout(5_000)
       });
-    } catch {
+    } catch (error) {
+      if (isTimeoutError(error)) {
+        throw new BackendError("Backend request timed out.", { timedOut: true });
+      }
       throw new BackendError("Backend request failed.");
     }
     if (!response.ok) {

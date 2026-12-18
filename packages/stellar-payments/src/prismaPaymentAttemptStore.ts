@@ -1,6 +1,6 @@
 import { Prisma, PrismaClient } from "@prisma/client";
 
-import { LumenError, type PaymentAttempt } from "@lumenbazaar/shared";
+import { LumenError, runTransactionWithRetry, type PaymentAttempt } from "@lumenbazaar/shared";
 
 import type {
   CreatePaymentAttemptInput,
@@ -69,7 +69,10 @@ export class PrismaPaymentAttemptStore implements PaymentAttemptStore {
 
   async claimSettlement(paymentAttemptId: string): Promise<PaymentAttempt | undefined> {
     // Transactional claim: only succeed if currently verified
-    const attempt = await this.db.$transaction(async (tx) => {
+    const attempt = await runTransactionWithRetry(
+      this.db,
+      { operation: "payment.claim_settlement", idempotencyKey: paymentAttemptId },
+      async (tx) => {
       const current = await tx.paymentAttempt.findUnique({
         where: { id: paymentAttemptId }
       });
@@ -108,7 +111,10 @@ export class PrismaPaymentAttemptStore implements PaymentAttemptStore {
     }
 
     // Transactional state update with guards
-    const updated = await this.db.$transaction(async (tx) => {
+    const updated = await runTransactionWithRetry(
+      this.db,
+      { operation: "payment.update_attempt", idempotencyKey: paymentAttemptId },
+      async (tx) => {
       // Validate legal state transition
       if (input.status !== undefined && !isLegalStateTransition(attempt.status, input.status)) {
         throw new LumenError(

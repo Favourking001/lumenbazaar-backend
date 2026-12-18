@@ -51,7 +51,10 @@ export type SchemaId = (typeof schemaIds)[keyof typeof schemaIds];
 export const settlementConfirmationSchemaV1 = z.object({
   correlationId: z.string().optional().describe("Optional trace correlation ID"),
   paymentAttemptId: z.string().describe("Foreign key to PaymentAttempt record"),
-  settlementId: z.string().optional().describe("Foreign key to Settlement record (may be null initially)"),
+  settlementId: z
+    .string()
+    .optional()
+    .describe("Foreign key to Settlement record (may be null initially)"),
   transactionHash: z.string().optional().describe("Stellar transaction hash if available"),
   network: z.string().describe("Network identifier (e.g., 'stellar:pubnet', 'stellar:testnet')")
 });
@@ -74,9 +77,30 @@ export type ResourceIndexingPayload = z.infer<typeof resourceIndexingSchemaV1>;
  * Can rebuild entire index or mark stale documents for re-indexing.
  */
 export const searchSyncSchemaV1 = z.object({
-  action: z.enum(["rebuild", "mark_stale"]).describe("Action to perform"),
+  action: z.enum(["rebuild", "mark_stale", "detect_drift"]).describe("Action to perform"),
   resourceId: z.string().optional().describe("Optional resource ID for targeted sync"),
-  network: z.string().optional().describe("Optional network filter")
+  network: z.string().optional().describe("Optional network filter"),
+  // Drift-scan continuation state (action: "detect_drift"). All scan state
+  // travels in the job payload so a scan resumes after a worker restart.
+  scanId: z.string().max(128).optional().describe("Drift scan identifier"),
+  phase: z.enum(["catalog", "index"]).optional().describe("Drift scan phase"),
+  cursor: z.string().max(128).optional().describe("Drift scan cursor (last scanned id)"),
+  snapshotAt: z.string().optional().describe("Drift scan snapshot bound (ISO 8601)"),
+  batchSize: z.number().int().min(1).max(500).optional().describe("Drift scan batch size bound"),
+  counts: z
+    .object({
+      missing: z.number().int().min(0),
+      stale: z.number().int().min(0),
+      orphaned: z.number().int().min(0)
+    })
+    .optional()
+    .describe("Accumulated drift counts"),
+  scannedCatalog: z.number().int().min(0).optional(),
+  scannedIndex: z.number().int().min(0).optional(),
+  repairsEnqueued: z.number().int().min(0).optional(),
+  repairFailures: z.number().int().min(0).optional(),
+  skippedSuspended: z.number().int().min(0).optional(),
+  oldestDriftSince: z.string().nullable().optional()
 });
 
 export type SearchSyncPayload = z.infer<typeof searchSyncSchemaV1>;
@@ -112,11 +136,9 @@ export type ReceiptFinalizerPayload = z.infer<typeof receiptFinalizerSchemaV1>;
  * Marks expired payments, archives settled payments, and maintains audit trail.
  */
 export const stalePaymentCleanupSchemaV1 = z.object({
-  action: z
-    .enum(["cleanup_expired", "cleanup_failed", "archive"])
-    .describe("Cleanup action"),
+  action: z.enum(["cleanup_expired", "cleanup_failed", "archive"]).describe("Cleanup action"),
   maxAgeMs: z.number().optional().describe("How long to keep records in milliseconds"),
-  policy: z.record(z.unknown()).optional().describe("Optional policy override")
+  policy: z.record(z.string(), z.unknown()).optional().describe("Optional policy override")
 });
 
 export type StalePaymentCleanupPayload = z.infer<typeof stalePaymentCleanupSchemaV1>;
@@ -130,7 +152,7 @@ export const webhookDeliverySchemaV1 = z.object({
   endpointId: z.string().describe("Foreign key to WebhookEndpoint record"),
   sellerId: z.string().describe("Foreign key to Seller record"),
   url: z.string().url().describe("Endpoint URL to deliver webhook to"),
-  payload: z.record(z.unknown()).describe("Webhook payload (WebhookPayload structure)"),
+  payload: z.record(z.string(), z.unknown()).describe("Webhook payload (WebhookPayload structure)"),
   secret: z.string().describe("Current secret for HMAC-SHA256 signing"),
   previousSecrets: z.array(z.string()).optional().describe("Previous secrets in rotation window"),
   attemptNumber: z.number().int().min(0).describe("Attempt number (0-indexed)")
@@ -204,8 +226,12 @@ export const schemaRegistry = {
  */
 export const jobEnvelopeSchema = z.object({
   schemaVersion: z.string().describe("Semantic version of the payload schema"),
-  schemaId: z.enum(Object.values(schemaIds) as [string, ...string[]]).describe("Unique identifier for job type"),
-  payload: z.record(z.unknown()).describe("Job payload (validated against schemaId schema)"),
+  schemaId: z
+    .enum(Object.values(schemaIds) as [string, ...string[]])
+    .describe("Unique identifier for job type"),
+  payload: z
+    .record(z.string(), z.unknown())
+    .describe("Job payload (validated against schemaId schema)"),
   traceparent: z.string().optional().describe("W3C Trace Context for distributed tracing")
 });
 
@@ -267,13 +293,15 @@ export const quarantineJobDataSchema = z.object({
   sourceJobName: z.string().describe("Original job name"),
   schemaVersion: z.string().optional().describe("Schema version from envelope (if present)"),
   schemaId: z.string().optional().describe("Schema ID from envelope (if present)"),
-  rawPayload: z.record(z.unknown()).describe("Raw unvalidated payload"),
-  reason: z.nativeEnum(QuarantineReason).describe("Why the job was quarantined"),
+  rawPayload: z.record(z.string(), z.unknown()).describe("Raw unvalidated payload"),
+  reason: z.enum(QuarantineReason).describe("Why the job was quarantined"),
   validationErrors: z
-    .array(z.object({
-      path: z.array(z.union([z.string(), z.number()])).describe("Path to invalid field"),
-      message: z.string().describe("Validation error message")
-    }))
+    .array(
+      z.object({
+        path: z.array(z.union([z.string(), z.number()])).describe("Path to invalid field"),
+        message: z.string().describe("Validation error message")
+      })
+    )
     .optional()
     .describe("Zod validation errors if applicable"),
   timestamp: z.string().datetime().describe("ISO 8601 timestamp when quarantined"),

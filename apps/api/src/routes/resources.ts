@@ -1,20 +1,47 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+
 import { type FastifyInstance, type FastifyRequest } from "fastify";
 import { z } from "zod";
 
-import { type PrivilegedReasonInput, type SellerApiKeyPrincipal } from "@lumenbazaar/shared";
+import {
+  LumenError,
+  type PrivilegedReasonInput,
+  type SellerApiKeyPrincipal
+} from "@lumenbazaar/shared";
 
 import { applyPrivateNoStore, sendConditionalGet } from "../http/conditional.js";
+import { getFullRequestUrl, setLinkHeader } from "../http/linkHeaders.js";
 import { parseBody, parseIfMatchHeader, parseParams, parseQuery } from "../http/validation.js";
+import {
+  type ModerationActor,
+  type ModerationAppealService,
+  type ReviewerActor,
+  type SellerActor
+} from "../services/moderationAppeals.js";
 import { type ResourceService } from "../services/resources.js";
 
 export type ResourceRouteOptions = {
   resourceService: ResourceService;
+  moderationAppealService: ModerationAppealService;
+  /**
+   * Reviewer credential (MODERATION_REVIEWER_TOKEN). Undefined disables
+   * every reviewer action over HTTP: quarantine and appeal decisions fail
+   * closed, and a seller API key never substitutes for it.
+   */
+  reviewerToken?: string | undefined;
 };
 
 export function registerResourceRoutes(app: FastifyInstance, options: ResourceRouteOptions) {
-  app.get("/v1/resources", async (request, reply) =>
-    sendConditionalGet(request, reply, await options.resourceService.listResources(request.query))
-  );
+  app.get("/v1/resources", async (request, reply) => {
+    const result = await options.resourceService.listResources(request.query);
+    // Set RFC 5988 Link header for cursor-based pagination
+    setLinkHeader(reply, {
+      requestUrl: getFullRequestUrl(request),
+      nextCursor: result.nextCursor,
+      previousCursor: null // listResources doesn't track previousCursor yet
+    });
+    return sendConditionalGet(request, reply, result);
+  });
 
   app.post("/v1/resources", async (request) =>
     options.resourceService.createResource(
@@ -22,6 +49,17 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceRo
       getSellerContext(request)
     )
   );
+
+  // Registered before the parameterized routes so the literal segment is
+  // never captured as a resource id. Authorization-specific: the batch is
+  // scoped to the calling seller, so it is never given a shared validator.
+  app.post("/v1/resources/bulk-mutations", async (request, reply) => {
+    applyPrivateNoStore(reply);
+    return options.resourceService.bulkMutateResources(
+      parseBody(request, z.unknown()),
+      getSellerContext(request)
+    );
+  });
 
   app.get("/v1/resources/:id", async (request, reply) => {
     const params = parseParams(request, z.object({ id: z.string().min(1) }));
@@ -89,6 +127,96 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceRo
     });
   });
 
+  // Moderation: reviewers quarantine; the owning seller appeals. Appeal
+  // responses are authorization-specific, never shared/public validators.
+  app.post("/v1/resources/:id/quarantine", async (request, reply) => {
+    const params = parseParams(request, z.object({ id: z.string().min(1) }));
+    applyPrivateNoStore(reply);
+    return options.moderationAppealService.quarantineResource(
+      params.id,
+      requireReviewerActor(request, options.reviewerToken),
+      parseBody(request, z.unknown())
+    );
+  });
+
+  app.post("/v1/resources/:id/appeals", async (request, reply) => {
+    const params = parseParams(request, z.object({ id: z.string().min(1) }));
+    applyPrivateNoStore(reply);
+    const body = parseBody(request, z.record(z.string(), z.unknown()));
+    return options.moderationAppealService.submitAppeal(params.id, requireSellerActor(request), {
+      ...body,
+      idempotencyKey: headerValue(request, "idempotency-key") ?? body.idempotencyKey
+    });
+  });
+
+  app.get("/v1/resources/:id/appeals", async (request, reply) => {
+    const params = parseParams(request, z.object({ id: z.string().min(1) }));
+    applyPrivateNoStore(reply);
+    const appeals = await options.moderationAppealService.listAppealsForResource(
+      params.id,
+      moderationActor(request, options.reviewerToken)
+    );
+    return { appeals };
+  });
+
+  app.get("/v1/resources/:id/appeals/:appealId", async (request, reply) => {
+    const params = parseParams(
+      request,
+      z.object({ id: z.string().min(1), appealId: z.string().min(1) })
+    );
+    applyPrivateNoStore(reply);
+    const result = await options.moderationAppealService.getAppeal(
+      params.appealId,
+      moderationActor(request, options.reviewerToken)
+    );
+    requireAppealBelongsToResource(result.appeal.resourceId, params.id);
+    return result;
+  });
+
+  app.post("/v1/resources/:id/appeals/:appealId/withdraw", async (request, reply) => {
+    const params = parseParams(
+      request,
+      z.object({ id: z.string().min(1), appealId: z.string().min(1) })
+    );
+    applyPrivateNoStore(reply);
+    await requireAppealResource(options, params.appealId, params.id, requireSellerActor(request));
+    return options.moderationAppealService.withdrawAppeal(
+      params.appealId,
+      requireSellerActor(request),
+      withIdempotencyKey(request)
+    );
+  });
+
+  app.post("/v1/resources/:id/appeals/:appealId/review", async (request, reply) => {
+    const params = parseParams(
+      request,
+      z.object({ id: z.string().min(1), appealId: z.string().min(1) })
+    );
+    applyPrivateNoStore(reply);
+    const reviewer = requireReviewerActor(request, options.reviewerToken);
+    await requireAppealResource(options, params.appealId, params.id, reviewer);
+    return options.moderationAppealService.startReview(
+      params.appealId,
+      reviewer,
+      withIdempotencyKey(request)
+    );
+  });
+
+  app.post("/v1/resources/:id/appeals/:appealId/decision", async (request, reply) => {
+    const params = parseParams(
+      request,
+      z.object({ id: z.string().min(1), appealId: z.string().min(1) })
+    );
+    applyPrivateNoStore(reply);
+    const reviewer = requireReviewerActor(request, options.reviewerToken);
+    await requireAppealResource(options, params.appealId, params.id, reviewer);
+    return options.moderationAppealService.decideAppeal(
+      params.appealId,
+      reviewer,
+      withIdempotencyKey(request)
+    );
+  });
+
   // Authorization-specific: seller-scoped list, never a shared/public validator.
   app.get("/v1/sellers/:sellerId/resources", async (request, reply) => {
     const params = parseParams(request, z.object({ sellerId: z.string().min(1) }));
@@ -135,4 +263,95 @@ function getSellerContext(
     sellerId: principal.sellerId,
     auditable: true
   };
+}
+
+function headerValue(request: FastifyRequest, name: string): string | undefined {
+  const raw = request.headers[name];
+  const value = (Array.isArray(raw) ? raw[0] : raw)?.trim();
+  return value === undefined || value.length === 0 ? undefined : value;
+}
+
+function withIdempotencyKey(request: FastifyRequest): Record<string, unknown> {
+  const body =
+    typeof request.body === "object" && request.body !== null && !Array.isArray(request.body)
+      ? (request.body as Record<string, unknown>)
+      : {};
+  const header = headerValue(request, "idempotency-key");
+  return header === undefined ? body : { ...body, idempotencyKey: header };
+}
+
+/**
+ * Seller actions require an authenticated seller API key: ownership of the
+ * quarantined resource is part of the appeal contract, so unauthenticated
+ * requests fail closed instead of using the public testnet behaviour.
+ */
+function requireSellerActor(request: FastifyRequest): SellerActor {
+  const principal = request.sellerApiKeyPrincipal as SellerApiKeyPrincipal | undefined;
+  if (principal === undefined) {
+    throw new LumenError(
+      "UNAUTHORIZED",
+      "A seller API key is required to submit or withdraw a moderation appeal."
+    );
+  }
+  return { kind: "seller", sellerId: principal.sellerId };
+}
+
+/**
+ * Reviewer actions require the reviewer credential plus a reviewer id for
+ * the audit trail. When no credential is configured they fail closed.
+ * Seller API keys are never accepted here, keeping the permissions
+ * separated.
+ */
+function requireReviewerActor(
+  request: FastifyRequest,
+  reviewerToken: string | undefined
+): ReviewerActor {
+  const presented = headerValue(request, "x-reviewer-token");
+  const reviewerId = headerValue(request, "x-reviewer-id");
+  if (
+    reviewerToken === undefined ||
+    presented === undefined ||
+    reviewerId === undefined ||
+    !tokensMatch(presented, reviewerToken)
+  ) {
+    throw new LumenError(
+      "FORBIDDEN",
+      "A valid reviewer credential and reviewer id are required for moderation actions."
+    );
+  }
+  return { kind: "reviewer", reviewerId };
+}
+
+function tokensMatch(presented: string, expected: string): boolean {
+  // Hash both sides so the comparison is constant-time regardless of length.
+  const presentedHash = createHash("sha256").update(presented).digest();
+  const expectedHash = createHash("sha256").update(expected).digest();
+  return timingSafeEqual(presentedHash, expectedHash);
+}
+
+/** Reads accept either the owning seller or a reviewer. */
+function moderationActor(
+  request: FastifyRequest,
+  reviewerToken: string | undefined
+): ModerationActor {
+  if (headerValue(request, "x-reviewer-token") !== undefined) {
+    return requireReviewerActor(request, reviewerToken);
+  }
+  return requireSellerActor(request);
+}
+
+function requireAppealBelongsToResource(appealResourceId: string, resourceId: string) {
+  if (appealResourceId !== resourceId) {
+    throw new LumenError("RESOURCE_NOT_FOUND", "Moderation appeal was not found.");
+  }
+}
+
+async function requireAppealResource(
+  options: ResourceRouteOptions,
+  appealId: string,
+  resourceId: string,
+  actor: ModerationActor
+) {
+  const { appeal } = await options.moderationAppealService.getAppeal(appealId, actor);
+  requireAppealBelongsToResource(appeal.resourceId, resourceId);
 }

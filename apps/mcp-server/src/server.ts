@@ -27,7 +27,7 @@ import {
   ValidationError
 } from "./errors.js";
 import { McpPaymentToolService } from "./paymentTools.js";
-import { type McpMetricsService } from "./metrics.js";
+import { classifyToolError, type McpMetricsService } from "./metrics.js";
 import { getToolDefinition, listToolDefinitions, type McpToolCapabilities } from "./tools.js";
 
 export type McpRequestExtra = {
@@ -116,6 +116,7 @@ export function createMcpServer(options: CreateMcpServerOptions = {}) {
     const req = request as { params: { name: string; arguments?: Record<string, unknown> } };
     const toolName = req.params.name;
     const requestExtra = extra as McpRequestExtra | undefined;
+    const toolMetric = options.metrics?.startTool(toolName);
 
     try {
       const capabilities = await capabilityProvider();
@@ -352,7 +353,7 @@ export function createMcpServer(options: CreateMcpServerOptions = {}) {
         string,
         unknown
       >;
-      options.metrics?.recordTool(toolName, "success");
+      toolMetric?.finish("success");
 
       return {
         content: [
@@ -364,10 +365,7 @@ export function createMcpServer(options: CreateMcpServerOptions = {}) {
         structuredContent: finalOutput
       };
     } catch (error) {
-      options.metrics?.recordTool(
-        toolName,
-        error instanceof CapabilityUnavailableError ? "unavailable" : "error"
-      );
+      toolMetric?.finish(classifyToolError(error));
       const errorInfo = handleToolError(
         error instanceof ZodError
           ? new ValidationError("Tool input or output did not match its schema.", {

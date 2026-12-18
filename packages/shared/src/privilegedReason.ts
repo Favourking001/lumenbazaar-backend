@@ -18,7 +18,8 @@ export const PRIVILEGED_OPERATIONS = [
   "resource.update",
   "resource.rollback",
   "resource.soft_delete",
-  "resource.restore"
+  "resource.restore",
+  "resource.bulk_status_update"
 ] as const;
 
 export type PrivilegedOperation = (typeof PRIVILEGED_OPERATIONS)[number];
@@ -67,7 +68,8 @@ export const PRIVILEGED_REASON_CODES = {
     "accidental_deletion",
     "compliance_cleared",
     "other"
-  ]
+  ],
+  "resource.bulk_status_update": ["seller_request", "moderation_action", "metadata_update", "other"]
 } as const satisfies Record<PrivilegedOperation, readonly string[]>;
 
 export type PrivilegedReasonCode<Operation extends PrivilegedOperation = PrivilegedOperation> =

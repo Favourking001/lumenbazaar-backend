@@ -13,13 +13,23 @@ import {
   serviceName,
   startTraceSpan,
   type McpResponseArtifactStore,
-  type McpResponsePolicy
+  type McpResponsePolicy,
+  defaultMcpResponsePolicy
 } from "@lumenbazaar/shared";
 
 import { BackendClient } from "./client.js";
 import { createMcpServer, mcpToolSchemaDocument } from "./server.js";
 import { createMcpMetricsService, mcpMetricRoute, type McpMetricsService } from "./metrics.js";
 import { type McpToolCapabilities } from "./tools.js";
+import {
+  buildCapabilityDocument,
+  computeCapabilityEtag,
+  etagMatches
+} from "./capabilities.js";
+import {
+  resolveMcpToolConcurrencyLimits,
+  type McpToolConcurrencyLimits
+} from "./concurrency.js";
 
 // ---------------------------------------------------------------------------
 // CORS configuration
@@ -132,6 +142,8 @@ export type McpHttpServerOptions = {
   responsePolicy?: McpResponsePolicy;
   /** Artifact store for truncated remainders. A fresh store is created when omitted. */
   artifactStore?: McpResponseArtifactStore;
+  /** Per-client/global tool concurrency bounds. Defaults from config. */
+  concurrencyLimits?: Partial<McpToolConcurrencyLimits>;
 };
 
 export type McpHttpServerHandle = {
@@ -150,6 +162,7 @@ type McpHttpRouteOptions = {
   requestGuard?: McpHttpRequestGuard;
   metrics?: McpMetricsService;
   allowedOrigins?: ReadonlySet<string>;
+  concurrencyLimits?: Partial<McpToolConcurrencyLimits>;
 };
 
 export class McpHttpRequestGuard {
@@ -161,6 +174,11 @@ export class McpHttpRequestGuard {
     private readonly maxBodyBytes = 1024 * 1024,
     private readonly trustProxy = false
   ) {}
+
+  /** Expose the configured request limits for capability discovery. */
+  limits() {
+    return { limit: this.limit, windowMs: this.windowMs, maxBodyBytes: this.maxBodyBytes };
+  }
 
   check(request: IncomingMessage) {
     const contentLength = Number(request.headers["content-length"] ?? 0);
@@ -238,7 +256,8 @@ export async function startMcpHttpServer(
       requestGuard,
       metrics,
       allowedOrigins,
-      environment: config.lumenEnv
+      environment: config.lumenEnv,
+      concurrencyLimits: options.concurrencyLimits ?? config.mcp.toolConcurrency
     }).catch(() => {
       sendJson(response, 500, {
         ok: false,
@@ -392,6 +411,74 @@ async function handleMcpHttpRequestInner(
     if (request.method !== "GET") return methodNotAllowed(response);
     const capabilities = await probeCapabilities(options.capabilityProvider);
     sendJson(response, 200, mcpToolSchemaDocument(capabilities));
+    return;
+  }
+
+  if (requestPath === "/capabilities") {
+    if (request.method !== "GET") return methodNotAllowed(response);
+    const capabilities = await probeCapabilities(options.capabilityProvider);
+    const concurrency = resolveMcpToolConcurrencyLimits(
+      options.concurrencyLimits ?? {}
+    );
+    const responsePolicy = options.responsePolicy ?? defaultMcpResponsePolicy;
+    const requestGuard = options.requestGuard;
+    const guardLimits = requestGuard === undefined
+      ? { limit: 120, windowMs: 60_000, maxBodyBytes: 1024 * 1024 }
+      : requestGuard.limits();
+    const { document, lastModified } = buildCapabilityDocument({
+      capabilities,
+      server: { name: serviceName, version: "0.1.0", commit: getReleaseCommit() },
+      limits: {
+        request: { maxBodyBytes: guardLimits.maxBodyBytes },
+        rateLimit: { limit: guardLimits.limit, windowMs: guardLimits.windowMs },
+        concurrency: { perClient: concurrency.perClient, global: concurrency.global },
+        response: {
+          defaultBudgetBytes: responsePolicy.defaultBudgetBytes,
+          budgets: responsePolicy.budgets,
+          artifactMaxBytes: responsePolicy.artifactMaxBytes,
+          artifactTtlMs: responsePolicy.artifactTtlMs,
+          artifactMaxEntries: responsePolicy.artifactMaxEntries
+        }
+      }
+    });
+    const etag = computeCapabilityEtag(document);
+
+    const ifNoneMatch = request.headers["if-none-match"];
+    if (ifNoneMatch !== undefined && etagMatches(ifNoneMatch, etag)) {
+      response.writeHead(304, {
+        "cache-control": "public, max-age=60, must-revalidate",
+        etag,
+        "last-modified": lastModified,
+        "x-content-type-options": "nosniff"
+      });
+      response.end();
+      return;
+    }
+
+    const ifModifiedSince = request.headers["if-modified-since"];
+    if (ifModifiedSince !== undefined) {
+      const since = new Date(ifModifiedSince);
+      const modified = new Date(lastModified);
+      if (!Number.isNaN(since.getTime()) && since >= modified) {
+        response.writeHead(304, {
+          "cache-control": "public, max-age=60, must-revalidate",
+          etag,
+          "last-modified": lastModified,
+          "x-content-type-options": "nosniff"
+        });
+        response.end();
+        return;
+      }
+    }
+
+    response.writeHead(200, {
+      "cache-control": "public, max-age=60, must-revalidate",
+      "content-type": "application/json",
+      etag,
+      "last-modified": lastModified,
+      "x-content-type-options": "nosniff"
+    });
+    response.end(JSON.stringify(document));
     return;
   }
 

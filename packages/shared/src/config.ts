@@ -128,6 +128,13 @@ export const envSchema = z.object({
   FACILITATOR_KMS_ENDPOINT: optionalNonEmptyStringEnv,
   FACILITATOR_KMS_TIMEOUT_MS: z.coerce.number().int().positive().default(5_000),
   EVENT_STREAM_SIGNING_SECRET: optionalNonEmptyStringEnv,
+  /**
+   * Shared credential for moderation reviewers (resource quarantine and
+   * appeal decisions). When unset, reviewer actions fail closed: no
+   * request can quarantine a resource or decide an appeal over HTTP.
+   * Seller API keys never grant reviewer access.
+   */
+  MODERATION_REVIEWER_TOKEN: optionalNonEmptyStringEnv,
   STELLAR_MAX_TRANSACTION_FEE_STROOPS: z.coerce.number().int().positive().default(50_000),
   STELLAR_INCLUSION_FEE_STROOPS: z.coerce.number().int().positive().default(100),
   /**
@@ -160,7 +167,37 @@ export const envSchema = z.object({
    * with parallel calls.
    */
   MCP_TOOL_CONCURRENCY_PER_CLIENT: z.coerce.number().int().positive().default(5),
-  MCP_TOOL_CONCURRENCY_GLOBAL: z.coerce.number().int().positive().default(50)
+  MCP_TOOL_CONCURRENCY_GLOBAL: z.coerce.number().int().positive().default(50),
+  /**
+   * Maximum age (in milliseconds) of search index results before they are
+   * considered stale and results are marked as degraded. Applies to all
+   * search endpoints.
+   */
+  SEARCH_INDEX_MAX_AGE_MS: z.coerce.number().int().positive().default(300_000) // 5 minutes
+   * Days seller API key usage audit records are retained before cleanup
+   * deletes them. Records carry only the key identifier, route template,
+   * outcome class, timestamp, and a keyed source fingerprint.
+   */
+  SELLER_API_KEY_USAGE_RETENTION_DAYS: z.coerce.number().int().min(1).max(3650).default(90),
+  /**
+   * Compiled resource-schema cache bounds (see
+   * docs/catalog/compiled-schema-cache.md). Attacker-controlled schemas
+   * must not exhaust process memory: entries, accounted bytes, and entry
+   * lifetime are all capped, with hard ceilings enforced here.
+   */
+  SCHEMA_CACHE_MAX_ENTRIES: z.coerce.number().int().positive().max(10_000).default(256),
+  SCHEMA_CACHE_MAX_BYTES: z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(64 * 1024 * 1024)
+    .default(4 * 1024 * 1024),
+  SCHEMA_CACHE_TTL_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(24 * 60 * 60 * 1000)
+    .default(5 * 60 * 1000)
 });
 
 export type RawEnv = z.input<typeof envSchema>;
@@ -493,6 +530,14 @@ export const configKeyMetadata: Record<keyof RawEnv, ConfigKeyMetadata> = {
       "Secret used to sign event-stream payloads. When unset, signed event streams are unavailable.",
     notes: "Supply via the hosting provider's secret manager; never commit a value."
   },
+  MODERATION_REVIEWER_TOKEN: {
+    owner: "api",
+    sensitivity: "secret",
+    section: "api",
+    description:
+      "Credential for moderation reviewers to quarantine resources and decide appeals. When unset, reviewer actions fail closed.",
+    notes: "Supply via the hosting provider's secret manager; never commit a value."
+  },
   STELLAR_MAX_TRANSACTION_FEE_STROOPS: {
     owner: "api, stellar-payments",
     sensitivity: "non-secret",
@@ -537,6 +582,42 @@ export const configKeyMetadata: Record<keyof RawEnv, ConfigKeyMetadata> = {
     sensitivity: "non-secret",
     section: "settlement",
     description: "Maximum wall-clock duration in milliseconds of one Horizon history traversal."
+  },
+  SEARCH_INDEX_MAX_AGE_MS: {
+    owner: "api, worker",
+    sensitivity: "non-secret",
+    section: "features",
+    description: "Maximum age in milliseconds of search index results before they are marked as stale."
+  SELLER_API_KEY_USAGE_RETENTION_DAYS: {
+    owner: "api",
+    sensitivity: "non-secret",
+    section: "api",
+    description:
+      "Days seller API key usage audit records are retained before cleanup deletes them.",
+    notes: "Usage records never contain key material, raw IP addresses, tokens, or request bodies."
+  },
+  SCHEMA_CACHE_MAX_ENTRIES: {
+    owner: "api",
+    sensitivity: "non-secret",
+    section: "api",
+    description: "Maximum compiled resource schemas retained in the in-process schema cache.",
+    notes: "Hard ceiling of 10000 entries; least-recently-used entries are evicted first."
+  },
+  SCHEMA_CACHE_MAX_BYTES: {
+    owner: "api",
+    sensitivity: "non-secret",
+    section: "api",
+    description:
+      "Maximum accounted bytes retained by the compiled resource-schema cache (canonical form plus parsed copy plus overhead per entry).",
+    notes:
+      "Hard ceiling of 64 MiB. Schemas whose accounted cost exceeds the bound are validated but not cached."
+  },
+  SCHEMA_CACHE_TTL_MS: {
+    owner: "api",
+    sensitivity: "non-secret",
+    section: "api",
+    description: "Lifetime in milliseconds of a compiled resource-schema cache entry.",
+    notes: "Hits do not extend the lifetime; expired entries are recompiled on next use."
   }
 };
 
@@ -585,8 +666,13 @@ export type AppConfig = {
   eventStreams: {
     signingSecret: string | undefined;
   };
+  moderation: {
+    /** Reviewer credential; undefined disables reviewer HTTP actions (fail closed). */
+    reviewerToken: string | undefined;
+  };
   features: {
     uptoScheme: boolean;
+    searchIndexMaxAgeMs: number;
   };
   networks: Record<NetworkId, NetworkConfig>;
 };
@@ -730,8 +816,12 @@ export function loadConfig(
     eventStreams: {
       signingSecret: env.EVENT_STREAM_SIGNING_SECRET
     },
+    moderation: {
+      reviewerToken: env.MODERATION_REVIEWER_TOKEN
+    },
     features: {
-      uptoScheme: env.ENABLE_UPTO_SCHEME
+      uptoScheme: env.ENABLE_UPTO_SCHEME,
+      searchIndexMaxAgeMs: env.SEARCH_INDEX_MAX_AGE_MS
     },
     networks
   };

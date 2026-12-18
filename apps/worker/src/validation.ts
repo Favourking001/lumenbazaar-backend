@@ -46,7 +46,9 @@ export type ValidationResult<T> =
  * @param version - Semantic version string (e.g., "1.2.3")
  * @returns Object with major, minor, patch fields or null
  */
-export function parseVersion(version: string): { major: number; minor: number; patch: number } | null {
+export function parseVersion(
+  version: string
+): { major: number; minor: number; patch: number } | null {
   const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
   if (!match) return null;
   return {
@@ -100,7 +102,7 @@ export function validateEnvelope(data: unknown): ValidationResult<Record<string,
         error: {
           reason: QuarantineReason.MALFORMED_ENVELOPE,
           message: `Invalid job envelope structure: ${error.message}`,
-          validationErrors: error.errors.map((e) => ({
+          validationErrors: error.issues.map((e) => ({
             path: e.path,
             message: e.message
           }))
@@ -170,7 +172,7 @@ export function validatePayload<T extends SchemaId>(
         error: {
           reason: QuarantineReason.SCHEMA_VALIDATION_FAILED,
           message: `Payload validation failed for schema ${schemaId}: ${error.message}`,
-          validationErrors: error.errors.map((e) => ({
+          validationErrors: error.issues.map((e) => ({
             path: e.path,
             message: e.message
           }))
@@ -312,7 +314,8 @@ export function createQuarantineJob(
 export function validateBatch(
   items: Array<{ schemaId: SchemaId; payload: unknown }>
 ): Array<ValidationResult<Record<string, unknown>>> {
-  return items.map(({ schemaId, payload }) =>
-    validatePayload(schemaId, payload) as ValidationResult<Record<string, unknown>>
+  return items.map(
+    ({ schemaId, payload }) =>
+      validatePayload(schemaId, payload) as ValidationResult<Record<string, unknown>>
   );
 }

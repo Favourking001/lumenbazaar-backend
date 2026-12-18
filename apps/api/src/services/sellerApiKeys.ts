@@ -4,7 +4,9 @@ import { z } from "zod";
 
 import {
   assertSellerActiveForOperation,
+  isSellerApiKeyScopeSubset,
   LumenError,
+  normalizeSellerApiKeyScopes,
   SELLER_API_KEY_MAX_TTL_DAYS,
   SELLER_API_KEY_PREFIX,
   SELLER_API_KEY_ROTATION_OVERLAP_SECONDS,
@@ -277,6 +279,21 @@ export class SellerApiKeyService {
       throw new LumenError("VALIDATION_FAILED", "Revoked API keys cannot be rotated.");
     }
 
+    // Rotation must never escalate privilege: explicitly requested scopes
+    // have to be a subset of the scopes the previous key already holds.
+    // Widening a key's capabilities requires issuing a new key instead.
+    const requestedScopes = (input as { scopes?: unknown } | null)?.scopes;
+    if (requestedScopes !== undefined) {
+      const parsedScopes = createSellerApiKeySchema.shape.scopes.safeParse(requestedScopes);
+      if (!parsedScopes.success || !isSellerApiKeyScopeSubset(parsedScopes.data, previous.scopes)) {
+        throw new LumenError(
+          "FORBIDDEN",
+          "Rotated API key scopes must not exceed the previous key's granted scopes.",
+          { details: { grantedScopes: [...previous.scopes] } }
+        );
+      }
+    }
+
     const rotatedOutAt = this.now();
     await this.store.markRotatedOut(previous.id, rotatedOutAt);
 
@@ -304,6 +321,9 @@ export class SellerApiKeyService {
       targetId: previous.id,
       targetType: "seller_api_key",
       metadata: {
+        name: previous.name,
+        scopes: [...replacement.apiKey.scopes],
+        previousScopes: [...previous.scopes],
         rotatedOutAt: rotatedOutAt.toISOString(),
         overlapSeconds: SELLER_API_KEY_ROTATION_OVERLAP_SECONDS,
         replacementKeyId: replacement.apiKey.id
@@ -335,7 +355,7 @@ export class SellerApiKeyService {
       actorType: "seller",
       targetId: record.id,
       targetType: "seller_api_key",
-      metadata: { name: record.name }
+      metadata: { name: record.name, scopes: [...record.scopes] }
     });
 
     return toPublicApiKey(revoked);
@@ -387,7 +407,8 @@ export class SellerApiKeyService {
     return {
       keyId: record.id,
       sellerId: record.sellerId,
-      scopes: [...record.scopes],
+      // Normalize so a legacy/unknown stored scope can never widen access.
+      scopes: normalizeSellerApiKeyScopes(record.scopes),
       expiresAt: record.expiresAt,
       sellerSuspended: sellerStatus?.status === "suspended"
     };

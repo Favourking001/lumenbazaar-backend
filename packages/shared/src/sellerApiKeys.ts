@@ -20,12 +20,28 @@ export const SELLER_API_KEY_MAX_TTL_DAYS = 365;
 /**
  * Scopes a seller API key may carry. Scopes are the only authorization
  * mechanism for key-authenticated calls; anything not listed here is denied.
+ * The vocabulary is stable: existing values never change meaning, and new
+ * capabilities are added as new scopes that existing keys do not receive
+ * until they are explicitly reissued with them (least-privilege migration,
+ * see docs/security/seller-api-key-scopes.md).
+ *
+ * - `resources:read`  — read the seller's catalog resources and versions.
+ * - `resources:write` — catalog writes: create, update, delete, roll back,
+ *   restore, and catalog resources for the owning seller.
+ * - `seller:read`     — read the owning seller's profile and key metadata.
+ * - `seller:write`    — seller administration: verify domain, issue, rotate,
+ *   and revoke API keys (never beyond the caller's own granted scopes).
+ * - `payments:read`   — read payment sessions, receipts, and receipt streams.
+ * - `webhooks:manage` — webhook management: create, read, update, delete,
+ *   rotate secrets, and inspect deliveries/events for webhook endpoints.
  */
 export const SELLER_API_KEY_SCOPES = [
   "resources:read",
   "resources:write",
   "seller:read",
-  "seller:write"
+  "seller:write",
+  "payments:read",
+  "webhooks:manage"
 ] as const;
 
 export type SellerApiKeyScope = (typeof SELLER_API_KEY_SCOPES)[number];
@@ -34,6 +50,51 @@ export const sellerApiKeyScopeSchema = z.enum(SELLER_API_KEY_SCOPES);
 
 export function isSellerApiKeyScope(value: string): value is SellerApiKeyScope {
   return (SELLER_API_KEY_SCOPES as readonly string[]).includes(value);
+}
+
+/**
+ * Read-only scopes granted to a legacy key whose stored scope list is empty
+ * or contains no recognized scope (for example a key issued before scopes
+ * were recorded). This is the least-privilege migration default: such a key
+ * keeps read access to its own seller/catalog data and gains no write,
+ * payment, or webhook capability until it is reissued with explicit scopes.
+ */
+export const SELLER_API_KEY_LEGACY_DEFAULT_SCOPES: readonly SellerApiKeyScope[] = [
+  "resources:read",
+  "seller:read"
+];
+
+/**
+ * Normalize a stored scope list to the stable vocabulary. Unknown values are
+ * dropped (fail closed for that capability rather than bricking the key),
+ * duplicates are removed, and an empty result falls back to the read-only
+ * legacy default above. Order follows {@link SELLER_API_KEY_SCOPES}.
+ */
+export function normalizeSellerApiKeyScopes(value: unknown): SellerApiKeyScope[] {
+  const granted = new Set<SellerApiKeyScope>();
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      if (typeof entry === "string" && isSellerApiKeyScope(entry)) {
+        granted.add(entry);
+      }
+    }
+  }
+  if (granted.size === 0) {
+    return [...SELLER_API_KEY_LEGACY_DEFAULT_SCOPES];
+  }
+  return SELLER_API_KEY_SCOPES.filter((scope) => granted.has(scope));
+}
+
+/**
+ * True when every requested scope is already granted. Used to reject
+ * privilege-escalating scope combinations: a key may only issue or rotate
+ * into scopes it (or the key being rotated) already holds.
+ */
+export function isSellerApiKeyScopeSubset(
+  requested: readonly SellerApiKeyScope[],
+  granted: readonly SellerApiKeyScope[]
+): boolean {
+  return requested.every((scope) => granted.includes(scope));
 }
 
 /**

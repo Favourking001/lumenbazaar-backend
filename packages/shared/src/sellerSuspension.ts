@@ -163,6 +163,15 @@ export function classifySellerHttpOperation(
   if (route === "/v1/sellers/:sellerId/verify-domain") {
     return "recovery";
   }
+  // Appealing a quarantined resource (or withdrawing that appeal) is a
+  // recovery action: it never republishes anything by itself, so a
+  // suspended seller may still use it.
+  if (
+    route === "/v1/resources/:id/appeals" ||
+    route === "/v1/resources/:id/appeals/:appealId/withdraw"
+  ) {
+    return "recovery";
+  }
   return "write";
 }
 

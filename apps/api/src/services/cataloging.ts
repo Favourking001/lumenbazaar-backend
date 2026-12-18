@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
 
 import { type Prisma } from "@prisma/client";
-import { LumenError, type CatalogEvent, type JsonObject, writeOutboxEvent } from "@lumenbazaar/shared";
+import {
+  LumenError,
+  runTransactionWithRetry,
+  type CatalogEvent,
+  type JsonObject,
+  writeOutboxEvent
+} from "@lumenbazaar/shared";
 
 import { type CatalogValidationService } from "./catalogValidation.js";
 import { parseDiscoveryMetadata, toResourceCreateInput } from "./discoveryMetadata.js";
@@ -117,7 +123,7 @@ export class CatalogService {
     // Create catalog event within transaction to ensure atomicity
     const db = (this.resourceService as any).db ?? (this.resourceService.getStore() as any).db;
     const event = db !== undefined
-      ? await db.$transaction(async (tx) => {
+      ? await runTransactionWithRetry(db, { operation: "catalog.record_event" }, async (tx) => {
           const evt = await this.eventStore.createCatalogEvent({
             resourceId: resource.id,
             sellerId: resource.sellerId,

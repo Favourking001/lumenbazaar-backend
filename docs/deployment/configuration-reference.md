@@ -35,6 +35,7 @@
 | `MCP_PUBLIC_URL`                  | string (URL) | Optional | `http://localhost:3001/mcp`                                     | non-secret  | api, mcp-server | Public URL of the MCP Streamable HTTP endpoint. Must not be a localhost or placeholder value in hosted environments.                                                                                                        |
 | `MCP_TOOL_CONCURRENCY_GLOBAL`     | integer      | Optional | `50`                                                            | non-secret  | mcp-server      | Maximum number of MCP tool calls executing concurrently across all clients. Separate from the HTTP request-rate limit.                                                                                                      |
 | `MCP_TOOL_CONCURRENCY_PER_CLIENT` | integer      | Optional | `5`                                                             | non-secret  | mcp-server      | Maximum number of MCP tool calls executing concurrently for one client, keyed on the authenticated client identity where available. Separate from the HTTP request-rate limit. Must not exceed MCP_TOOL_CONCURRENCY_GLOBAL. |
+| `MODERATION_REVIEWER_TOKEN`       | string       | Optional | `<redacted>`                                                    | secret      | api             | Credential for moderation reviewers to quarantine resources and decide appeals. When unset, reviewer actions fail closed. Supply via the hosting provider's secret manager; never commit a value.                           |
 
 ## Data stores
 

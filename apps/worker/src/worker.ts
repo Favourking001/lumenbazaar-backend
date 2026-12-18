@@ -16,6 +16,7 @@ import {
 import { settlementReconciliationJobId } from "@lumenbazaar/stellar-payments";
 import { createBullMqConnection, createBullMqQueue, queueNames, type QueueName } from "./queues.js";
 import { quarantineInvalidJob, handleQuarantineJob } from "./quarantine.js";
+import { createWorkerMetricsService, captureQueueMetrics, type WorkerMetricsService } from "./metrics.js";
 import { handleNetworkHealth, type NetworkHealthJobData } from "./workers/networkHealth.js";
 import { handleOutboxRelay, type OutboxRelayJobData } from "./workers/outboxRelay.js";
 import { handleOutboxCleanup, type OutboxCleanupJobData } from "./workers/outboxCleanup.js";
@@ -43,31 +44,48 @@ import { handleResourcePurge, type ResourcePurgeJobData } from "./workers/resour
 async function traceWorkerJob(
   job: Job<Record<string, unknown>>,
   queueName: QueueName,
-  callback: () => Promise<void>
+  callback: () => Promise<void>,
+  metricsService?: WorkerMetricsService
 ) {
+  const startTimeMs = Date.now();
   const parent = typeof job.data.traceparent === "string" ? job.data.traceparent : undefined;
-  return runWithTraceparent(parent, async () => {
-    const settlementHash = safeIdentifierHash(job.data.settlementId);
-    const receiptHash = safeIdentifierHash(job.data.receiptId);
-    const span = startTraceSpan(
-      "worker.job",
-      {
-        "messaging.destination.name": queueName,
-        "messaging.operation": "process",
-        "app.job.name": job.name,
-        ...(settlementHash === undefined ? {} : { "app.settlement.id_hash": settlementHash }),
-        ...(receiptHash === undefined ? {} : { "app.receipt.id_hash": receiptHash })
-      },
-      4
-    );
-    return span.run(async () => {
-      try {
-        await callback();
-      } finally {
-        span.end();
-      }
+  let succeeded = false;
+
+  try {
+    return await runWithTraceparent(parent, async () => {
+      const settlementHash = safeIdentifierHash(job.data.settlementId);
+      const receiptHash = safeIdentifierHash(job.data.receiptId);
+      const span = startTraceSpan(
+        "worker.job",
+        {
+          "messaging.destination.name": queueName,
+          "messaging.operation": "process",
+          "app.job.name": job.name,
+          ...(settlementHash === undefined ? {} : { "app.settlement.id_hash": settlementHash }),
+          ...(receiptHash === undefined ? {} : { "app.receipt.id_hash": receiptHash })
+        },
+        4
+      );
+      return span.run(async () => {
+        try {
+          await callback();
+          succeeded = true;
+        } finally {
+          span.end();
+        }
+      });
     });
-  });
+  } finally {
+    // Record processing duration
+    if (metricsService !== undefined) {
+      const durationMs = Date.now() - startTimeMs;
+      metricsService.observeProcessingDuration(
+        queueName,
+        durationMs,
+        succeeded ? "success" : "failed"
+      );
+    }
+  }
 }
 
 /**
@@ -187,11 +205,27 @@ export class BullMqWorkerBackend implements WorkerBackend {
   private readonly processed: WorkerJob[] = [];
   private readonly settlementQueue: Queue;
   private readonly deadLetterQueue: Queue;
+  private readonly resourceIndexingQueue: Queue;
+  private readonly searchSyncQueue: Queue;
+  private readonly allQueues: Map<QueueName, Queue>;
+  private readonly metricsService: WorkerMetricsService;
+  private metricsInterval: NodeJS.Timer | null = null;
 
   constructor(private readonly config: AppConfig) {
     this.connection = createBullMqConnection(config);
     this.settlementQueue = createBullMqQueue(queueNames.settlementConfirmation, config);
     this.deadLetterQueue = createBullMqQueue(queueNames.deadLetter, config);
+    this.resourceIndexingQueue = createBullMqQueue(queueNames.resourceIndexing, config);
+    this.searchSyncQueue = createBullMqQueue(queueNames.searchSync, config);
+    this.metricsService = createWorkerMetricsService();
+
+    // Map all queues for metrics collection
+    this.allQueues = new Map([
+      [queueNames.settlementConfirmation, this.settlementQueue],
+      [queueNames.deadLetter, this.deadLetterQueue],
+      [queueNames.resourceIndexing, this.resourceIndexingQueue],
+      [queueNames.searchSync, this.searchSyncQueue]
+    ]);
   }
 
   async start() {
@@ -211,7 +245,7 @@ export class BullMqWorkerBackend implements WorkerBackend {
               resolveSellerStatus: resolveSellerStatusFromDb
             });
             this.recordProcessedJob(job, queueNames.resourceIndexing);
-          }),
+          }, this.metricsService),
         {
           connection: this.connection
         }
@@ -235,7 +269,7 @@ export class BullMqWorkerBackend implements WorkerBackend {
             this.config
           );
           this.recordProcessedJob(job, queueNames.settlementConfirmation);
-        }),
+        }, this.metricsService),
       {
         connection: this.connection
       }
@@ -261,10 +295,16 @@ export class BullMqWorkerBackend implements WorkerBackend {
             if (payload === null) return; // Job was quarantined
 
             await handleSearchSync(job as Job<SearchSyncJobData>, {
-              resolveSellerStatus: resolveSellerStatusFromDb
+              resolveSellerStatus: resolveSellerStatusFromDb,
+              // Drift detection emits idempotent repair jobs and its own
+              // cursor-based continuation jobs through the existing queues.
+              repairQueues: {
+                resourceIndexing: this.resourceIndexingQueue,
+                searchSync: this.searchSyncQueue
+              }
             });
             this.recordProcessedJob(job, queueNames.searchSync);
-          }),
+          }, this.metricsService),
         {
           connection: this.connection
         }
@@ -286,7 +326,7 @@ export class BullMqWorkerBackend implements WorkerBackend {
 
             await handleNetworkHealth(job as Job<NetworkHealthJobData>);
             this.recordProcessedJob(job, queueNames.networkHealth);
-          }),
+          }, this.metricsService),
         {
           connection: this.connection
         }
@@ -308,7 +348,7 @@ export class BullMqWorkerBackend implements WorkerBackend {
 
             await handleOutboxRelay(job as Job<OutboxRelayJobData>, this.config);
             this.recordProcessedJob(job, queueNames.outboxRelay);
-          }),
+          }, this.metricsService),
         {
           connection: this.connection
         }
@@ -330,7 +370,7 @@ export class BullMqWorkerBackend implements WorkerBackend {
 
             await handleReceiptFinalizer(job as Job<ReceiptFinalizerJobData>);
             this.recordProcessedJob(job, queueNames.receiptFinalizer);
-          }),
+          }, this.metricsService),
         {
           connection: this.connection
         }
@@ -352,7 +392,7 @@ export class BullMqWorkerBackend implements WorkerBackend {
 
             await handleStalePaymentCleanup(job as Job<StalePaymentCleanupJobData>);
             this.recordProcessedJob(job, queueNames.stalePaymentCleanup);
-          }),
+          }, this.metricsService),
         {
           connection: this.connection
         }
@@ -374,7 +414,7 @@ export class BullMqWorkerBackend implements WorkerBackend {
 
             await handleOutboxCleanup(job as Job<OutboxCleanupJobData>, this.config);
             this.recordProcessedJob(job, queueNames.outboxCleanup);
-          }),
+          }, this.metricsService),
         {
           connection: this.connection
         }
@@ -396,7 +436,7 @@ export class BullMqWorkerBackend implements WorkerBackend {
 
             await handleResourcePurge(job as Job<ResourcePurgeJobData>, this.config);
             this.recordProcessedJob(job, queueNames.resourcePurge);
-          }),
+          }, this.metricsService),
         {
           connection: this.connection
         }
@@ -404,12 +444,44 @@ export class BullMqWorkerBackend implements WorkerBackend {
     );
 
     await Promise.all(this.workers.map(async (worker) => worker.waitUntilReady()));
+
+    // Start background metrics collection (every 10 seconds)
+    this.startMetricsCollection();
+
     await this.resumePendingSettlements();
   }
 
+  private startMetricsCollection() {
+    this.metricsInterval = setInterval(() => {
+      void this.collectQueueMetrics();
+    }, 10000); // Collect metrics every 10 seconds
+  }
+
+  private async collectQueueMetrics() {
+    if (this.allQueues.size === 0) {
+      return;
+    }
+
+    // Collect metrics for all tracked queues in parallel
+    await Promise.all(
+      Array.from(this.allQueues.entries()).map(async ([queueName, queue]) => {
+        await captureQueueMetrics(queue, this.metricsService, queueName);
+      })
+    );
+  }
+
   async stop() {
+    if (this.metricsInterval !== null) {
+      clearInterval(this.metricsInterval);
+      this.metricsInterval = null;
+    }
     await Promise.all(this.workers.map((worker) => worker.close()));
-    await Promise.all([this.settlementQueue.close(), this.deadLetterQueue.close()]);
+    await Promise.all([
+      this.settlementQueue.close(),
+      this.deadLetterQueue.close(),
+      this.resourceIndexingQueue.close(),
+      this.searchSyncQueue.close()
+    ]);
     await this.connection.quit();
     await disconnectPrismaClient();
   }

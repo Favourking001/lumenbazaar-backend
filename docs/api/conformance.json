@@ -1,7 +1,7 @@
 {
   "suite": "stellar-x402",
   "version": "0.1.0",
-  "commit": "000ec312cbd726db7e5c5ecadaaa9c835cf1db21",
+  "commit": "6d8810c63cd90d539bc479e9066c3127ecdd7488",
   "protocol": {
     "name": "x402",
     "version": 2,

@@ -69,16 +69,27 @@ export async function enqueueSettlementConfirmation(
 export async function enqueueResourceIndexing(
   queue: Queue,
   data: ResourceIndexingJobData,
-  { delayMs = 1000, maxAttempts = 5 } = {}
+  {
+    delayMs = 1000,
+    maxAttempts = 5,
+    jobId,
+    removeOnComplete = true
+  }: {
+    delayMs?: number;
+    maxAttempts?: number;
+    jobId?: string;
+    removeOnComplete?: boolean | number;
+  } = {}
 ) {
   const envelope = createEnvelopeWithTraceparent(data, schemaIds.resourceIndexing);
   return queue.add("resource-indexing", envelope, {
+    ...(jobId === undefined ? {} : { jobId }),
     attempts: maxAttempts,
     backoff: {
       type: "exponential",
       delay: delayMs
     },
-    removeOnComplete: true,
+    removeOnComplete,
     removeOnFail: false
   });
 }
@@ -86,18 +97,53 @@ export async function enqueueResourceIndexing(
 export async function enqueueSearchSync(
   queue: Queue,
   data: SearchSyncJobData,
-  { delayMs = 1000, maxAttempts = 3 } = {}
+  {
+    delayMs = 1000,
+    maxAttempts = 3,
+    jobId,
+    removeOnComplete = true
+  }: {
+    delayMs?: number;
+    maxAttempts?: number;
+    jobId?: string;
+    removeOnComplete?: boolean | number;
+  } = {}
 ) {
   const envelope = createEnvelopeWithTraceparent(data, schemaIds.searchSync);
   return queue.add("search-sync", envelope, {
+    ...(jobId === undefined ? {} : { jobId }),
     attempts: maxAttempts,
     backoff: {
       type: "exponential",
       delay: delayMs
     },
-    removeOnComplete: true,
+    removeOnComplete,
     removeOnFail: false
   });
+}
+
+/**
+ * Enqueue a search index drift scan. The scan chains its own bounded,
+ * cursor-based continuation jobs; supplying a stable `scanId` makes
+ * re-enqueueing the same scan a no-op.
+ */
+export async function enqueueSearchDriftScan(
+  queue: Queue,
+  { network, batchSize, scanId }: { network?: string; batchSize?: number; scanId?: string } = {}
+) {
+  return enqueueSearchSync(
+    queue,
+    {
+      action: "detect_drift",
+      ...(network === undefined ? {} : { network }),
+      ...(batchSize === undefined ? {} : { batchSize }),
+      ...(scanId === undefined ? {} : { scanId })
+    },
+    {
+      ...(scanId === undefined ? {} : { jobId: `search-drift-scan-${scanId}` }),
+      removeOnComplete: 1000
+    }
+  );
 }
 
 export async function enqueueNetworkHealth(

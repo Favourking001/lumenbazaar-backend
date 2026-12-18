@@ -186,6 +186,171 @@ describe("MCP HTTP server", () => {
     }
   });
 
+  it("exposes a versioned capability discovery endpoint", async () => {
+    const server = await startMcpHttpServer({
+      host: "127.0.0.1",
+      port: 0,
+      capabilityProvider: async () => ({ backend: true, exact: true })
+    });
+
+    try {
+      const response = await fetch(`http://127.0.0.1:${server.port}/capabilities`);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toContain("application/json");
+      expect(response.headers.get("etag")).toBeTruthy();
+      expect(response.headers.get("last-modified")).toBeTruthy();
+      expect(response.headers.get("cache-control")).toMatch(/public/);
+
+      const body = (await response.json()) as {
+        schemaVersion: number;
+        protocolVersion: string;
+        server: { name: string; version: string; commit: string };
+        capabilities: { tools: Record<string, unknown> };
+        tools: Array<{
+          name: string;
+          paymentRequired: boolean;
+          paymentRequirements: { scheme: string; networks: string[] } | null;
+          capability: string;
+        }>;
+        limits: {
+          request: { maxBodyBytes: number };
+          rateLimit: { limit: number; windowMs: number };
+          concurrency: { perClient: number; global: number };
+          response: { defaultBudgetBytes: number; budgets: Record<string, number> };
+        };
+      };
+
+      expect(body.schemaVersion).toBe(1);
+      expect(body.protocolVersion).toBe("2025-06-18");
+      expect(body.server.name).toBe("lumenbazaar-backend");
+      expect(body.server.version).toBe("0.1.0");
+      expect(body.capabilities.tools).toEqual({});
+
+      // Deterministic ordering by name
+      const names = body.tools.map((tool) => tool.name);
+      expect(names).toEqual([...names].sort());
+
+      // All registered backend+exact+local tools are present
+      expect(names).toEqual(
+        expect.arrayContaining([
+          "list_supported_networks",
+          "search_paid_resources",
+          "inspect_resource",
+          "prepare_payment",
+          "call_paid_resource",
+          "get_payment_receipt",
+          "inspect_budget",
+          "get_response_artifact"
+        ])
+      );
+
+      // Payment requirements only for exact-payment tools
+      const preparePayment = body.tools.find((tool) => tool.name === "prepare_payment");
+      expect(preparePayment?.paymentRequired).toBe(true);
+      expect(preparePayment?.paymentRequirements).toMatchObject({
+        scheme: "exact",
+        networks: ["stellar:testnet", "stellar:pubnet"]
+      });
+      const listNetworks = body.tools.find((tool) => tool.name === "list_supported_networks");
+      expect(listNetworks?.paymentRequired).toBe(false);
+      expect(listNetworks?.paymentRequirements).toBeNull();
+
+      // Every tool carries JSON schemas
+      expect(body.tools.every((tool) => tool.inputSchema !== undefined)).toBe(true);
+      expect(body.tools.every((tool) => tool.outputSchema !== undefined)).toBe(true);
+
+      // Server limits are reported
+      expect(body.limits.request.maxBodyBytes).toBe(1024 * 1024);
+      expect(body.limits.rateLimit.limit).toBe(120);
+      expect(body.limits.concurrency.perClient).toBe(5);
+      expect(body.limits.concurrency.global).toBe(50);
+      expect(body.limits.response.defaultBudgetBytes).toBeGreaterThan(0);
+
+      // Every descriptor validates against the capability schema
+      for (const tool of body.tools) {
+        expect(tool.capability).toMatch(/^(backend|exact|local)$/);
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("redacts unavailable exact-payment tools when exact capability is off", async () => {
+    const server = await startMcpHttpServer({
+      host: "127.0.0.1",
+      port: 0,
+      capabilityProvider: async () => ({ backend: true, exact: false })
+    });
+
+    try {
+      const response = await fetch(`http://127.0.0.1:${server.port}/capabilities`);
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { tools: Array<{ name: string }> };
+      const names = body.tools.map((tool) => tool.name);
+      expect(names).toContain("search_paid_resources");
+      expect(names).not.toContain("call_paid_resource");
+      expect(names).not.toContain("prepare_payment");
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("supports conditional requests with ETag and Last-Modified", async () => {
+    const server = await startMcpHttpServer({
+      host: "127.0.0.1",
+      port: 0,
+      capabilityProvider: async () => ({ backend: true, exact: true })
+    });
+
+    try {
+      const first = await fetch(`http://127.0.0.1:${server.port}/capabilities`);
+      expect(first.status).toBe(200);
+      const etag = first.headers.get("etag");
+      const lastModified = first.headers.get("last-modified");
+      expect(etag).toBeTruthy();
+      expect(lastModified).toBeTruthy();
+
+      // If-None-Match matching returns 304
+      const conditional = await fetch(`http://127.0.0.1:${server.port}/capabilities`, {
+        headers: { "if-none-match": etag! }
+      });
+      expect(conditional.status).toBe(304);
+      expect(await conditional.text()).toBe("");
+
+      // If-Modified-Since at/after last-modified returns 304
+      const since = await fetch(`http://127.0.0.1:${server.port}/capabilities`, {
+        headers: { "if-modified-since": lastModified! }
+      });
+      expect(since.status).toBe(304);
+
+      // Non-matching ETag returns 200
+      const mismatched = await fetch(`http://127.0.0.1:${server.port}/capabilities`, {
+        headers: { "if-none-match": '"stale"' }
+      });
+      expect(mismatched.status).toBe(200);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("returns 405 for non-GET on /capabilities", async () => {
+    const server = await startMcpHttpServer({
+      host: "127.0.0.1",
+      port: 0,
+      capabilityProvider: async () => ({ backend: true, exact: true })
+    });
+
+    try {
+      const response = await fetch(`http://127.0.0.1:${server.port}/capabilities`, {
+        method: "POST"
+      });
+      expect(response.status).toBe(405);
+      expect(response.headers.get("allow")).toBe("GET");
+    } finally {
+      await server.close();
+    }
+  });
+
   it("uses forwarding headers only when trusted proxy mode is explicit", async () => {
     const server = await startMcpHttpServer({
       host: "127.0.0.1",

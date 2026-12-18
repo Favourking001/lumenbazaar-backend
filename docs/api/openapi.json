@@ -5,7 +5,7 @@
     "version": "0.1.0",
     "description": "Facilitator, seller catalog, discovery, and conformance APIs for LumenBazaar.",
     "x-release": {
-      "commit": "000ec312cbd726db7e5c5ecadaaa9c835cf1db21",
+      "commit": "6d8810c63cd90d539bc479e9066c3127ecdd7488",
       "version": "0.1.0",
       "protocol": "stellar-x402",
       "x402Version": 2,
@@ -2659,6 +2659,11 @@
                     "walletAddress": { "type": "string" },
                     "domain": { "type": "string" },
                     "domainVerifiedAt": { "type": ["string", "null"], "format": "date-time" },
+                    "domainVerificationExpiresAt": {
+                      "type": ["string", "null"],
+                      "format": "date-time",
+                      "description": "When the current domain ownership evidence expires. Expired evidence must be renewed before sensitive catalog changes."
+                    },
                     "status": {
                       "type": "string",
                       "enum": ["active", "suspended"],
@@ -2807,6 +2812,11 @@
                     "walletAddress": { "type": "string" },
                     "domain": { "type": "string" },
                     "domainVerifiedAt": { "type": ["string", "null"], "format": "date-time" },
+                    "domainVerificationExpiresAt": {
+                      "type": ["string", "null"],
+                      "format": "date-time",
+                      "description": "When the current domain ownership evidence expires. Expired evidence must be renewed before sensitive catalog changes."
+                    },
                     "status": {
                       "type": "string",
                       "enum": ["active", "suspended"],
@@ -3192,12 +3202,28 @@
     "/v1/sellers/{sellerId}/verify-domain": {
       "post": {
         "operationId": "verifySellerDomain",
-        "summary": "Create or complete a seller domain verification challenge.",
+        "summary": "Rotate a seller domain verification/renewal challenge, or complete it with evidence. Evidence is time-bounded and must be renewed before expiry.",
         "tags": ["sellers"],
         "requestBody": {
           "required": true,
           "content": {
-            "application/json": { "schema": { "type": "object", "additionalProperties": true } }
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "method": {
+                    "type": "string",
+                    "enum": ["well-known", "dns"],
+                    "default": "well-known"
+                  },
+                  "evidence": {
+                    "type": "string",
+                    "description": "Published challenge evidence. Only the current (unrotated) challenge can verify or renew."
+                  }
+                }
+              }
+            }
           }
         },
         "responses": {
@@ -3222,7 +3248,194 @@
               }
             },
             "content": {
-              "application/json": { "schema": { "type": "object", "additionalProperties": true } }
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "sellerId",
+                    "domain",
+                    "method",
+                    "challengeToken",
+                    "challenge",
+                    "verified",
+                    "state",
+                    "domainVerifiedAt",
+                    "verificationIssuedAt",
+                    "verificationExpiresAt",
+                    "challengeIssuedAt",
+                    "renewalPendingAt"
+                  ],
+                  "properties": {
+                    "sellerId": { "type": "string" },
+                    "domain": { "type": "string" },
+                    "method": { "type": "string", "enum": ["well-known", "dns"] },
+                    "challengeToken": {
+                      "type": "string",
+                      "description": "Current challenge token. Rotated on every challenge issue and consumed on success, so prior challenges cannot renew verification."
+                    },
+                    "challenge": { "type": "string" },
+                    "verified": {
+                      "type": "boolean",
+                      "description": "Whether the persisted evidence is current (unexpired) right now."
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": ["unverified", "active", "expiring", "expired", "renewal-pending"],
+                      "description": "Domain verification lifecycle state derived from persisted issue/expiry timestamps. Expired evidence is never reported as active."
+                    },
+                    "domainVerifiedAt": { "type": ["string", "null"], "format": "date-time" },
+                    "verificationIssuedAt": { "type": ["string", "null"], "format": "date-time" },
+                    "verificationExpiresAt": { "type": ["string", "null"], "format": "date-time" },
+                    "challengeIssuedAt": { "type": "string", "format": "date-time" },
+                    "renewalPendingAt": { "type": ["string", "null"], "format": "date-time" }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded. The client must wait before retrying. See Retry-After header.",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sellers/{sellerId}/domain-verification": {
+      "get": {
+        "operationId": "getSellerDomainVerification",
+        "summary": "Read the seller domain verification lifecycle state and issue/expiry timestamps without rotating the challenge.",
+        "tags": ["sellers"],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "sellerId",
+                    "domain",
+                    "method",
+                    "verified",
+                    "state",
+                    "verificationIssuedAt",
+                    "verificationExpiresAt",
+                    "renewalPendingAt"
+                  ],
+                  "properties": {
+                    "sellerId": { "type": "string" },
+                    "domain": { "type": "string" },
+                    "method": { "type": ["string", "null"], "enum": ["well-known", "dns", null] },
+                    "verified": { "type": "boolean" },
+                    "state": {
+                      "type": "string",
+                      "enum": ["unverified", "active", "expiring", "expired", "renewal-pending"],
+                      "description": "Domain verification lifecycle state derived from persisted issue/expiry timestamps. Expired evidence is never reported as active."
+                    },
+                    "verificationIssuedAt": { "type": ["string", "null"], "format": "date-time" },
+                    "verificationExpiresAt": { "type": ["string", "null"], "format": "date-time" },
+                    "renewalPendingAt": { "type": ["string", "null"], "format": "date-time" }
+                  }
+                }
+              }
             }
           },
           "429": {
@@ -3332,7 +3545,15 @@
                     "minItems": 1,
                     "items": {
                       "type": "string",
-                      "enum": ["resources:read", "resources:write", "seller:read", "seller:write"]
+                      "enum": [
+                        "resources:read",
+                        "resources:write",
+                        "seller:read",
+                        "seller:write",
+                        "payments:read",
+                        "webhooks:manage"
+                      ],
+                      "description": "Fine-grained seller API key scope. A key can only access seller-facing routes covered by its granted scopes; see docs/security/seller-api-key-scopes.md."
                     }
                   },
                   "expiresInDays": {
@@ -3402,8 +3623,11 @@
                               "resources:read",
                               "resources:write",
                               "seller:read",
-                              "seller:write"
-                            ]
+                              "seller:write",
+                              "payments:read",
+                              "webhooks:manage"
+                            ],
+                            "description": "Fine-grained seller API key scope. A key can only access seller-facing routes covered by its granted scopes; see docs/security/seller-api-key-scopes.md."
                           }
                         },
                         "status": { "type": "string", "enum": ["active", "revoked"] },
@@ -3576,8 +3800,11 @@
                                 "resources:read",
                                 "resources:write",
                                 "seller:read",
-                                "seller:write"
-                              ]
+                                "seller:write",
+                                "payments:read",
+                                "webhooks:manage"
+                              ],
+                              "description": "Fine-grained seller API key scope. A key can only access seller-facing routes covered by its granted scopes; see docs/security/seller-api-key-scopes.md."
                             }
                           },
                           "status": { "type": "string", "enum": ["active", "revoked"] },
@@ -3753,8 +3980,11 @@
                               "resources:read",
                               "resources:write",
                               "seller:read",
-                              "seller:write"
-                            ]
+                              "seller:write",
+                              "payments:read",
+                              "webhooks:manage"
+                            ],
+                            "description": "Fine-grained seller API key scope. A key can only access seller-facing routes covered by its granted scopes; see docs/security/seller-api-key-scopes.md."
                           }
                         },
                         "status": { "type": "string", "enum": ["active", "revoked"] },
@@ -3921,7 +4151,15 @@
                       "type": "array",
                       "items": {
                         "type": "string",
-                        "enum": ["resources:read", "resources:write", "seller:read", "seller:write"]
+                        "enum": [
+                          "resources:read",
+                          "resources:write",
+                          "seller:read",
+                          "seller:write",
+                          "payments:read",
+                          "webhooks:manage"
+                        ],
+                        "description": "Fine-grained seller API key scope. A key can only access seller-facing routes covered by its granted scopes; see docs/security/seller-api-key-scopes.md."
                       }
                     },
                     "status": { "type": "string", "enum": ["active", "revoked"] },
@@ -3935,6 +4173,434 @@
                     },
                     "createdAt": { "type": "string", "format": "date-time" },
                     "updatedAt": { "type": "string", "format": "date-time" }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded. The client must wait before retrying. See Retry-After header.",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sellers/{sellerId}/api-keys/usage": {
+      "get": {
+        "operationId": "listSellerApiKeyUsage",
+        "summary": "List seller API key usage audit records, newest first. Requires a seller API key with the seller:read scope for this seller; records reference keys by identifier only and never contain key material, raw IP addresses, tokens, or request bodies.",
+        "tags": ["sellers"],
+        "parameters": [
+          {
+            "name": "keyId",
+            "in": "query",
+            "description": "Only return usage recorded for this API key identifier.",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "description": "Only return usage with this outcome class.",
+            "schema": {
+              "type": "string",
+              "enum": ["success", "denied", "rate_limited", "client_error", "server_error"],
+              "description": "Outcome class derived from the response status: success (2xx/3xx), denied (401/403), rate_limited (429), client_error (other 4xx), server_error (5xx)."
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Only return usage at or after this timestamp.",
+            "schema": { "type": "string", "format": "date-time" }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Only return usage at or before this timestamp.",
+            "schema": { "type": "string", "format": "date-time" }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque pagination cursor from a previous response. Paging stops at the maximum result window of 1000 results; a cursor at or beyond that depth is rejected with RESULT_WINDOW_EXCEEDED.",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum records per page. Default 25, maximum 100.",
+            "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              },
+              "cache-control": {
+                "description": "Cache-Control for an authorization-specific response: private, no-store. The response varies by credentials and must not be stored by shared caches.",
+                "schema": { "type": "string" }
+              },
+              "vary": {
+                "description": "Vary: X-Api-Key. The response depends on the seller API key presented, so caches must not share it across credentials.",
+                "schema": { "type": "string" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["usage", "nextCursor"],
+                  "properties": {
+                    "usage": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id",
+                          "sellerId",
+                          "keyId",
+                          "method",
+                          "routeTemplate",
+                          "outcome",
+                          "statusCode",
+                          "sourceFingerprint",
+                          "createdAt"
+                        ],
+                        "properties": {
+                          "id": { "type": "string" },
+                          "sellerId": { "type": "string" },
+                          "keyId": {
+                            "type": "string",
+                            "description": "Identifier of the API key that was used; never the key secret or its hash."
+                          },
+                          "method": { "type": "string" },
+                          "routeTemplate": {
+                            "type": "string",
+                            "description": "Route template (for example /v1/sellers/:sellerId/api-keys), never a concrete URL or query string."
+                          },
+                          "outcome": {
+                            "type": "string",
+                            "enum": [
+                              "success",
+                              "denied",
+                              "rate_limited",
+                              "client_error",
+                              "server_error"
+                            ],
+                            "description": "Outcome class derived from the response status: success (2xx/3xx), denied (401/403), rate_limited (429), client_error (other 4xx), server_error (5xx)."
+                          },
+                          "statusCode": { "type": "integer" },
+                          "sourceFingerprint": {
+                            "type": "string",
+                            "description": "Keyed one-way fingerprint of the caller. Raw IP addresses, tokens, and request bodies are never stored."
+                          },
+                          "createdAt": { "type": "string", "format": "date-time" }
+                        }
+                      }
+                    },
+                    "nextCursor": { "type": ["string", "null"] }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded. The client must wait before retrying. See Retry-After header.",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sellers/{sellerId}/api-keys/usage/summary": {
+      "get": {
+        "operationId": "summarizeSellerApiKeyUsage",
+        "summary": "Summarize seller API key usage by outcome, key, and route template over a window of at most 366 days (default: the last 30 days). Requires a seller API key with the seller:read scope for this seller.",
+        "tags": ["sellers"],
+        "parameters": [
+          {
+            "name": "keyId",
+            "in": "query",
+            "description": "Only return usage recorded for this API key identifier.",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Only return usage at or after this timestamp.",
+            "schema": { "type": "string", "format": "date-time" }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Only return usage at or before this timestamp.",
+            "schema": { "type": "string", "format": "date-time" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              },
+              "cache-control": {
+                "description": "Cache-Control for an authorization-specific response: private, no-store. The response varies by credentials and must not be stored by shared caches.",
+                "schema": { "type": "string" }
+              },
+              "vary": {
+                "description": "Vary: X-Api-Key. The response depends on the seller API key presented, so caches must not share it across credentials.",
+                "schema": { "type": "string" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["sellerId", "from", "to", "total", "byOutcome", "byKey", "byRoute"],
+                  "properties": {
+                    "sellerId": { "type": "string" },
+                    "from": { "type": "string", "format": "date-time" },
+                    "to": { "type": "string", "format": "date-time" },
+                    "total": { "type": "integer", "minimum": 0 },
+                    "byOutcome": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": ["outcome", "count"],
+                        "properties": {
+                          "outcome": {
+                            "type": "string",
+                            "enum": [
+                              "success",
+                              "denied",
+                              "rate_limited",
+                              "client_error",
+                              "server_error"
+                            ],
+                            "description": "Outcome class derived from the response status: success (2xx/3xx), denied (401/403), rate_limited (429), client_error (other 4xx), server_error (5xx)."
+                          },
+                          "count": { "type": "integer", "minimum": 0 }
+                        }
+                      }
+                    },
+                    "byKey": {
+                      "type": "array",
+                      "maxItems": 100,
+                      "items": {
+                        "type": "object",
+                        "required": ["keyId", "count", "lastSeenAt"],
+                        "properties": {
+                          "keyId": { "type": "string" },
+                          "count": { "type": "integer", "minimum": 0 },
+                          "lastSeenAt": { "type": ["string", "null"], "format": "date-time" }
+                        }
+                      }
+                    },
+                    "byRoute": {
+                      "type": "array",
+                      "maxItems": 100,
+                      "items": {
+                        "type": "object",
+                        "required": ["method", "routeTemplate", "count", "lastSeenAt"],
+                        "properties": {
+                          "method": { "type": "string" },
+                          "routeTemplate": { "type": "string" },
+                          "count": { "type": "integer", "minimum": 0 },
+                          "lastSeenAt": { "type": ["string", "null"], "format": "date-time" }
+                        }
+                      }
+                    },
+                    "firstSeenAt": { "type": ["string", "null"], "format": "date-time" },
+                    "lastSeenAt": { "type": ["string", "null"], "format": "date-time" }
                   }
                 }
               }
@@ -4118,7 +4784,14 @@
                           "inputSchema": { "type": "object", "additionalProperties": true },
                           "outputSchema": { "type": "object", "additionalProperties": true },
                           "extensions": { "type": "object", "additionalProperties": true },
-                          "status": { "type": "string", "enum": ["draft", "active", "inactive"] },
+                          "status": {
+                            "type": "string",
+                            "enum": ["draft", "active", "inactive", "quarantined"],
+                            "description": "quarantined is a reviewer-set moderation state: the resource is unavailable and only an accepted moderation appeal restores its pre-quarantine status. Sellers cannot set or clear it."
+                          },
+                          "quarantinedAt": { "type": ["string", "null"], "format": "date-time" },
+                          "quarantineReasonCode": { "type": ["string", "null"] },
+                          "statusBeforeQuarantine": { "type": ["string", "null"] },
                           "version": {
                             "type": "integer",
                             "minimum": 1,
@@ -4279,7 +4952,14 @@
                   "inputSchema": { "type": "object", "additionalProperties": true },
                   "outputSchema": { "type": "object", "additionalProperties": true },
                   "extensions": { "type": "object", "additionalProperties": true },
-                  "status": { "type": "string", "enum": ["draft", "active", "inactive"] },
+                  "status": {
+                    "type": "string",
+                    "enum": ["draft", "active", "inactive", "quarantined"],
+                    "description": "quarantined is a reviewer-set moderation state: the resource is unavailable and only an accepted moderation appeal restores its pre-quarantine status. Sellers cannot set or clear it."
+                  },
+                  "quarantinedAt": { "type": ["string", "null"], "format": "date-time" },
+                  "quarantineReasonCode": { "type": ["string", "null"] },
+                  "statusBeforeQuarantine": { "type": ["string", "null"] },
                   "version": {
                     "type": "integer",
                     "minimum": 1,
@@ -4352,7 +5032,14 @@
                     "inputSchema": { "type": "object", "additionalProperties": true },
                     "outputSchema": { "type": "object", "additionalProperties": true },
                     "extensions": { "type": "object", "additionalProperties": true },
-                    "status": { "type": "string", "enum": ["draft", "active", "inactive"] },
+                    "status": {
+                      "type": "string",
+                      "enum": ["draft", "active", "inactive", "quarantined"],
+                      "description": "quarantined is a reviewer-set moderation state: the resource is unavailable and only an accepted moderation appeal restores its pre-quarantine status. Sellers cannot set or clear it."
+                    },
+                    "quarantinedAt": { "type": ["string", "null"], "format": "date-time" },
+                    "quarantineReasonCode": { "type": ["string", "null"] },
+                    "statusBeforeQuarantine": { "type": ["string", "null"] },
                     "version": {
                       "type": "integer",
                       "minimum": 1,
@@ -4360,6 +5047,197 @@
                     },
                     "createdAt": { "type": "string", "format": "date-time" },
                     "updatedAt": { "type": "string", "format": "date-time" }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded. The client must wait before retrying. See Retry-After header.",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/resources/bulk-mutations": {
+      "post": {
+        "operationId": "bulkMutateResources",
+        "summary": "Apply one bounded status change to up to 50 owned resources, all-or-nothing. A rejected batch changes nothing and returns 409 CONFLICT with per-item conflicts in error.details.conflicts.",
+        "tags": ["resources"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["resourceIds", "mutation"],
+                "description": "One bounded status change applied to resources the calling seller owns, all-or-nothing. Ownership, eligibility, and pinned expected versions are validated for the whole batch before commit. Duplicate identifiers are normalized (deduplicated and sorted) before processing. A seller API key with the resources:write scope is required. On rejection nothing changes and error.details.conflicts lists each conflicting identifier with reason not_found (unknown identifiers and other sellers' resources, indistinguishably), version_conflict, or ineligible_state. Changed resources are versioned and queued for search reindexing through the durable indexing path.",
+                "properties": {
+                  "resourceIds": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "items": { "type": "string", "minLength": 1, "maxLength": 128 }
+                  },
+                  "mutation": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["type", "status"],
+                    "properties": {
+                      "type": { "type": "string", "enum": ["set_status"] },
+                      "status": { "type": "string", "enum": ["draft", "active", "inactive"] }
+                    }
+                  },
+                  "expectedVersions": {
+                    "type": "object",
+                    "maxProperties": 50,
+                    "description": "Optional optimistic-concurrency precondition per resource identifier: the version read. Identifiers not listed are still compare-and-swapped against the version read inside the transaction. Keys must appear in resourceIds.",
+                    "additionalProperties": { "type": "integer", "minimum": 1 }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              },
+              "cache-control": {
+                "description": "Cache-Control for an authorization-specific response: private, no-store. The response varies by credentials and must not be stored by shared caches.",
+                "schema": { "type": "string" }
+              },
+              "vary": {
+                "description": "Vary: X-Api-Key. The response depends on the seller API key presented, so caches must not share it across credentials.",
+                "schema": { "type": "string" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["mutation", "results", "duplicatesRemoved"],
+                  "properties": {
+                    "mutation": {
+                      "type": "object",
+                      "required": ["type", "status"],
+                      "properties": {
+                        "type": { "type": "string", "enum": ["set_status"] },
+                        "status": { "type": "string", "enum": ["draft", "active", "inactive"] }
+                      }
+                    },
+                    "results": {
+                      "type": "array",
+                      "description": "One deterministic outcome per normalized identifier, in sorted order.",
+                      "items": {
+                        "type": "object",
+                        "required": ["resourceId", "outcome", "status", "version"],
+                        "properties": {
+                          "resourceId": { "type": "string" },
+                          "outcome": { "type": "string", "enum": ["updated", "unchanged"] },
+                          "status": { "type": "string", "enum": ["draft", "active", "inactive"] },
+                          "version": { "type": "integer", "minimum": 1 }
+                        }
+                      }
+                    },
+                    "duplicatesRemoved": { "type": "integer", "minimum": 0 }
                   }
                 }
               }
@@ -4534,7 +5412,14 @@
                     "inputSchema": { "type": "object", "additionalProperties": true },
                     "outputSchema": { "type": "object", "additionalProperties": true },
                     "extensions": { "type": "object", "additionalProperties": true },
-                    "status": { "type": "string", "enum": ["draft", "active", "inactive"] },
+                    "status": {
+                      "type": "string",
+                      "enum": ["draft", "active", "inactive", "quarantined"],
+                      "description": "quarantined is a reviewer-set moderation state: the resource is unavailable and only an accepted moderation appeal restores its pre-quarantine status. Sellers cannot set or clear it."
+                    },
+                    "quarantinedAt": { "type": ["string", "null"], "format": "date-time" },
+                    "quarantineReasonCode": { "type": ["string", "null"] },
+                    "statusBeforeQuarantine": { "type": ["string", "null"] },
                     "version": {
                       "type": "integer",
                       "minimum": 1,
@@ -4684,7 +5569,14 @@
                   "inputSchema": { "type": "object", "additionalProperties": true },
                   "outputSchema": { "type": "object", "additionalProperties": true },
                   "extensions": { "type": "object", "additionalProperties": true },
-                  "status": { "type": "string", "enum": ["draft", "active", "inactive"] },
+                  "status": {
+                    "type": "string",
+                    "enum": ["draft", "active", "inactive", "quarantined"],
+                    "description": "quarantined is a reviewer-set moderation state: the resource is unavailable and only an accepted moderation appeal restores its pre-quarantine status. Sellers cannot set or clear it."
+                  },
+                  "quarantinedAt": { "type": ["string", "null"], "format": "date-time" },
+                  "quarantineReasonCode": { "type": ["string", "null"] },
+                  "statusBeforeQuarantine": { "type": ["string", "null"] },
                   "version": {
                     "type": "integer",
                     "minimum": 1,
@@ -4774,7 +5666,14 @@
                     "inputSchema": { "type": "object", "additionalProperties": true },
                     "outputSchema": { "type": "object", "additionalProperties": true },
                     "extensions": { "type": "object", "additionalProperties": true },
-                    "status": { "type": "string", "enum": ["draft", "active", "inactive"] },
+                    "status": {
+                      "type": "string",
+                      "enum": ["draft", "active", "inactive", "quarantined"],
+                      "description": "quarantined is a reviewer-set moderation state: the resource is unavailable and only an accepted moderation appeal restores its pre-quarantine status. Sellers cannot set or clear it."
+                    },
+                    "quarantinedAt": { "type": ["string", "null"], "format": "date-time" },
+                    "quarantineReasonCode": { "type": ["string", "null"] },
+                    "statusBeforeQuarantine": { "type": ["string", "null"] },
                     "version": {
                       "type": "integer",
                       "minimum": 1,
@@ -5017,7 +5916,14 @@
                     "inputSchema": { "type": "object", "additionalProperties": true },
                     "outputSchema": { "type": "object", "additionalProperties": true },
                     "extensions": { "type": "object", "additionalProperties": true },
-                    "status": { "type": "string", "enum": ["draft", "active", "inactive"] },
+                    "status": {
+                      "type": "string",
+                      "enum": ["draft", "active", "inactive", "quarantined"],
+                      "description": "quarantined is a reviewer-set moderation state: the resource is unavailable and only an accepted moderation appeal restores its pre-quarantine status. Sellers cannot set or clear it."
+                    },
+                    "quarantinedAt": { "type": ["string", "null"], "format": "date-time" },
+                    "quarantineReasonCode": { "type": ["string", "null"] },
+                    "statusBeforeQuarantine": { "type": ["string", "null"] },
                     "version": {
                       "type": "integer",
                       "minimum": 1,
@@ -5557,7 +6463,14 @@
                         "inputSchema": { "type": "object", "additionalProperties": true },
                         "outputSchema": { "type": "object", "additionalProperties": true },
                         "extensions": { "type": "object", "additionalProperties": true },
-                        "status": { "type": "string", "enum": ["draft", "active", "inactive"] },
+                        "status": {
+                          "type": "string",
+                          "enum": ["draft", "active", "inactive", "quarantined"],
+                          "description": "quarantined is a reviewer-set moderation state: the resource is unavailable and only an accepted moderation appeal restores its pre-quarantine status. Sellers cannot set or clear it."
+                        },
+                        "quarantinedAt": { "type": ["string", "null"], "format": "date-time" },
+                        "quarantineReasonCode": { "type": ["string", "null"] },
+                        "statusBeforeQuarantine": { "type": ["string", "null"] },
                         "version": {
                           "type": "integer",
                           "minimum": 1,
@@ -5993,6 +6906,1471 @@
             },
             "content": {
               "application/json": { "schema": { "type": "object", "additionalProperties": true } }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded. The client must wait before retrying. See Retry-After header.",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/resources/{id}/quarantine": {
+      "post": {
+        "operationId": "quarantineResource",
+        "summary": "Reviewer only: quarantine a resource, making it unavailable until an accepted appeal. Requires the reviewer credential (x-reviewer-token) and x-reviewer-id; fails closed when no reviewer credential is configured. Seller API keys are never accepted.",
+        "tags": ["resources"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["reasonCode"],
+                "properties": {
+                  "reasonCode": {
+                    "type": "string",
+                    "enum": [
+                      "policy_violation",
+                      "duplicate_content",
+                      "unsafe_target",
+                      "suspected_fraud",
+                      "other"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              },
+              "cache-control": {
+                "description": "Cache-Control for an authorization-specific response: private, no-store. The response varies by credentials and must not be stored by shared caches.",
+                "schema": { "type": "string" }
+              },
+              "vary": {
+                "description": "Vary: X-Api-Key. The response depends on the seller API key presented, so caches must not share it across credentials.",
+                "schema": { "type": "string" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "sellerId",
+                    "type",
+                    "name",
+                    "description",
+                    "url",
+                    "routeTemplate",
+                    "network",
+                    "payTo",
+                    "assetCode",
+                    "assetIssuer",
+                    "amount",
+                    "inputSchema",
+                    "outputSchema",
+                    "extensions",
+                    "status"
+                  ],
+                  "properties": {
+                    "id": { "type": "string" },
+                    "sellerId": { "type": "string" },
+                    "type": { "type": "string", "enum": ["http", "mcp"] },
+                    "name": { "type": "string" },
+                    "description": { "type": "string" },
+                    "url": { "type": "string", "format": "uri" },
+                    "displayUrl": { "type": ["string", "null"] },
+                    "routeTemplate": { "type": "string" },
+                    "network": { "type": "string", "enum": ["stellar:testnet", "stellar:pubnet"] },
+                    "payTo": { "type": "string" },
+                    "assetCode": { "type": "string" },
+                    "assetIssuer": { "type": "string" },
+                    "amount": { "type": "string" },
+                    "inputSchema": { "type": "object", "additionalProperties": true },
+                    "outputSchema": { "type": "object", "additionalProperties": true },
+                    "extensions": { "type": "object", "additionalProperties": true },
+                    "status": {
+                      "type": "string",
+                      "enum": ["draft", "active", "inactive", "quarantined"],
+                      "description": "quarantined is a reviewer-set moderation state: the resource is unavailable and only an accepted moderation appeal restores its pre-quarantine status. Sellers cannot set or clear it."
+                    },
+                    "quarantinedAt": { "type": ["string", "null"], "format": "date-time" },
+                    "quarantineReasonCode": { "type": ["string", "null"] },
+                    "statusBeforeQuarantine": { "type": ["string", "null"] },
+                    "version": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "Optimistic-concurrency version. Starts at 1 and increments atomically on every update, delete, or rollback. Mutations must supply the version they read, in the If-Match header or the version request field; a stale version is rejected with 409 RESOURCE_VERSION_CONFLICT."
+                    },
+                    "createdAt": { "type": "string", "format": "date-time" },
+                    "updatedAt": { "type": "string", "format": "date-time" }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded. The client must wait before retrying. See Retry-After header.",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/resources/{id}/appeals": {
+      "post": {
+        "operationId": "submitResourceAppeal",
+        "summary": "Owning seller only (seller API key, resources:write): appeal a quarantined resource. Submission does not republish the resource. One open appeal per resource; replaying the idempotency key returns the original appeal.",
+        "tags": ["resources"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["reasonCode", "statement", "idempotencyKey"],
+                "properties": {
+                  "reasonCode": {
+                    "type": "string",
+                    "enum": [
+                      "factual_error",
+                      "policy_misapplied",
+                      "remediated",
+                      "ownership_verified",
+                      "other"
+                    ]
+                  },
+                  "statement": { "type": "string", "minLength": 1, "maxLength": 4000 },
+                  "idempotencyKey": {
+                    "type": "string",
+                    "minLength": 8,
+                    "maxLength": 128,
+                    "description": "Replay protection: resubmitting the same key with the same payload returns the original appeal; a different payload is a 409 conflict. May also be sent as the Idempotency-Key header."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              },
+              "cache-control": {
+                "description": "Cache-Control for an authorization-specific response: private, no-store. The response varies by credentials and must not be stored by shared caches.",
+                "schema": { "type": "string" }
+              },
+              "vary": {
+                "description": "Vary: X-Api-Key. The response depends on the seller API key presented, so caches must not share it across credentials.",
+                "schema": { "type": "string" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "resourceId",
+                    "sellerId",
+                    "status",
+                    "reasonCode",
+                    "statement",
+                    "version",
+                    "createdAt",
+                    "updatedAt"
+                  ],
+                  "properties": {
+                    "id": { "type": "string" },
+                    "resourceId": { "type": "string" },
+                    "sellerId": { "type": "string" },
+                    "status": {
+                      "type": "string",
+                      "enum": ["submitted", "under_review", "accepted", "rejected", "withdrawn"],
+                      "description": "Appeal lifecycle. accepted, rejected, and withdrawn are terminal. Submitting, reviewing, rejecting, or withdrawing never republishes the resource; only accepted restores its pre-quarantine status."
+                    },
+                    "reasonCode": {
+                      "type": "string",
+                      "enum": [
+                        "factual_error",
+                        "policy_misapplied",
+                        "remediated",
+                        "ownership_verified",
+                        "other"
+                      ]
+                    },
+                    "statement": { "type": "string" },
+                    "idempotencyKey": { "type": "string" },
+                    "reviewerId": { "type": ["string", "null"] },
+                    "decisionReasonCode": {
+                      "type": ["string", "null"],
+                      "enum": [
+                        "appeal_upheld",
+                        "remediation_verified",
+                        "policy_violation_confirmed",
+                        "insufficient_evidence",
+                        "duplicate_appeal",
+                        "other",
+                        null
+                      ]
+                    },
+                    "decisionNote": { "type": ["string", "null"] },
+                    "decidedAt": { "type": ["string", "null"], "format": "date-time" },
+                    "withdrawnAt": { "type": ["string", "null"], "format": "date-time" },
+                    "version": { "type": "integer", "minimum": 1 },
+                    "createdAt": { "type": "string", "format": "date-time" },
+                    "updatedAt": { "type": "string", "format": "date-time" }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded. The client must wait before retrying. See Retry-After header.",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "listResourceAppeals",
+        "summary": "List moderation appeals for a resource. Owning seller or reviewer only.",
+        "tags": ["resources"],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              },
+              "cache-control": {
+                "description": "Cache-Control for an authorization-specific response: private, no-store. The response varies by credentials and must not be stored by shared caches.",
+                "schema": { "type": "string" }
+              },
+              "vary": {
+                "description": "Vary: X-Api-Key. The response depends on the seller API key presented, so caches must not share it across credentials.",
+                "schema": { "type": "string" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["appeals"],
+                  "properties": {
+                    "appeals": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id",
+                          "resourceId",
+                          "sellerId",
+                          "status",
+                          "reasonCode",
+                          "statement",
+                          "version",
+                          "createdAt",
+                          "updatedAt"
+                        ],
+                        "properties": {
+                          "id": { "type": "string" },
+                          "resourceId": { "type": "string" },
+                          "sellerId": { "type": "string" },
+                          "status": {
+                            "type": "string",
+                            "enum": [
+                              "submitted",
+                              "under_review",
+                              "accepted",
+                              "rejected",
+                              "withdrawn"
+                            ],
+                            "description": "Appeal lifecycle. accepted, rejected, and withdrawn are terminal. Submitting, reviewing, rejecting, or withdrawing never republishes the resource; only accepted restores its pre-quarantine status."
+                          },
+                          "reasonCode": {
+                            "type": "string",
+                            "enum": [
+                              "factual_error",
+                              "policy_misapplied",
+                              "remediated",
+                              "ownership_verified",
+                              "other"
+                            ]
+                          },
+                          "statement": { "type": "string" },
+                          "idempotencyKey": { "type": "string" },
+                          "reviewerId": { "type": ["string", "null"] },
+                          "decisionReasonCode": {
+                            "type": ["string", "null"],
+                            "enum": [
+                              "appeal_upheld",
+                              "remediation_verified",
+                              "policy_violation_confirmed",
+                              "insufficient_evidence",
+                              "duplicate_appeal",
+                              "other",
+                              null
+                            ]
+                          },
+                          "decisionNote": { "type": ["string", "null"] },
+                          "decidedAt": { "type": ["string", "null"], "format": "date-time" },
+                          "withdrawnAt": { "type": ["string", "null"], "format": "date-time" },
+                          "version": { "type": "integer", "minimum": 1 },
+                          "createdAt": { "type": "string", "format": "date-time" },
+                          "updatedAt": { "type": "string", "format": "date-time" }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded. The client must wait before retrying. See Retry-After header.",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/resources/{id}/appeals/{appealId}": {
+      "get": {
+        "operationId": "getResourceAppeal",
+        "summary": "Fetch a moderation appeal with its immutable transition history. Owning seller or reviewer only.",
+        "tags": ["resources"],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              },
+              "cache-control": {
+                "description": "Cache-Control for an authorization-specific response: private, no-store. The response varies by credentials and must not be stored by shared caches.",
+                "schema": { "type": "string" }
+              },
+              "vary": {
+                "description": "Vary: X-Api-Key. The response depends on the seller API key presented, so caches must not share it across credentials.",
+                "schema": { "type": "string" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["appeal", "transitions"],
+                  "properties": {
+                    "appeal": {
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "resourceId",
+                        "sellerId",
+                        "status",
+                        "reasonCode",
+                        "statement",
+                        "version",
+                        "createdAt",
+                        "updatedAt"
+                      ],
+                      "properties": {
+                        "id": { "type": "string" },
+                        "resourceId": { "type": "string" },
+                        "sellerId": { "type": "string" },
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "submitted",
+                            "under_review",
+                            "accepted",
+                            "rejected",
+                            "withdrawn"
+                          ],
+                          "description": "Appeal lifecycle. accepted, rejected, and withdrawn are terminal. Submitting, reviewing, rejecting, or withdrawing never republishes the resource; only accepted restores its pre-quarantine status."
+                        },
+                        "reasonCode": {
+                          "type": "string",
+                          "enum": [
+                            "factual_error",
+                            "policy_misapplied",
+                            "remediated",
+                            "ownership_verified",
+                            "other"
+                          ]
+                        },
+                        "statement": { "type": "string" },
+                        "idempotencyKey": { "type": "string" },
+                        "reviewerId": { "type": ["string", "null"] },
+                        "decisionReasonCode": {
+                          "type": ["string", "null"],
+                          "enum": [
+                            "appeal_upheld",
+                            "remediation_verified",
+                            "policy_violation_confirmed",
+                            "insufficient_evidence",
+                            "duplicate_appeal",
+                            "other",
+                            null
+                          ]
+                        },
+                        "decisionNote": { "type": ["string", "null"] },
+                        "decidedAt": { "type": ["string", "null"], "format": "date-time" },
+                        "withdrawnAt": { "type": ["string", "null"], "format": "date-time" },
+                        "version": { "type": "integer", "minimum": 1 },
+                        "createdAt": { "type": "string", "format": "date-time" },
+                        "updatedAt": { "type": "string", "format": "date-time" }
+                      }
+                    },
+                    "transitions": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id",
+                          "appealId",
+                          "toStatus",
+                          "actorType",
+                          "actorId",
+                          "reasonCode",
+                          "createdAt"
+                        ],
+                        "properties": {
+                          "id": { "type": "string" },
+                          "appealId": { "type": "string" },
+                          "fromStatus": {
+                            "type": ["string", "null"],
+                            "enum": [
+                              "submitted",
+                              "under_review",
+                              "accepted",
+                              "rejected",
+                              "withdrawn",
+                              null
+                            ]
+                          },
+                          "toStatus": {
+                            "type": "string",
+                            "enum": [
+                              "submitted",
+                              "under_review",
+                              "accepted",
+                              "rejected",
+                              "withdrawn"
+                            ]
+                          },
+                          "actorType": { "type": "string", "enum": ["seller", "reviewer"] },
+                          "actorId": { "type": "string" },
+                          "reasonCode": { "type": "string" },
+                          "note": { "type": ["string", "null"] },
+                          "createdAt": { "type": "string", "format": "date-time" }
+                        },
+                        "description": "Immutable audit history entry; transitions are append-only."
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded. The client must wait before retrying. See Retry-After header.",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/resources/{id}/appeals/{appealId}/withdraw": {
+      "post": {
+        "operationId": "withdrawResourceAppeal",
+        "summary": "Owning seller only: withdraw an open appeal. The resource stays quarantined.",
+        "tags": ["resources"],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "reasonCode": {
+                    "type": "string",
+                    "enum": [
+                      "factual_error",
+                      "policy_misapplied",
+                      "remediated",
+                      "ownership_verified",
+                      "other"
+                    ]
+                  },
+                  "note": { "type": "string", "maxLength": 2000 },
+                  "idempotencyKey": { "type": "string", "minLength": 8, "maxLength": 128 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              },
+              "cache-control": {
+                "description": "Cache-Control for an authorization-specific response: private, no-store. The response varies by credentials and must not be stored by shared caches.",
+                "schema": { "type": "string" }
+              },
+              "vary": {
+                "description": "Vary: X-Api-Key. The response depends on the seller API key presented, so caches must not share it across credentials.",
+                "schema": { "type": "string" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "resourceId",
+                    "sellerId",
+                    "status",
+                    "reasonCode",
+                    "statement",
+                    "version",
+                    "createdAt",
+                    "updatedAt"
+                  ],
+                  "properties": {
+                    "id": { "type": "string" },
+                    "resourceId": { "type": "string" },
+                    "sellerId": { "type": "string" },
+                    "status": {
+                      "type": "string",
+                      "enum": ["submitted", "under_review", "accepted", "rejected", "withdrawn"],
+                      "description": "Appeal lifecycle. accepted, rejected, and withdrawn are terminal. Submitting, reviewing, rejecting, or withdrawing never republishes the resource; only accepted restores its pre-quarantine status."
+                    },
+                    "reasonCode": {
+                      "type": "string",
+                      "enum": [
+                        "factual_error",
+                        "policy_misapplied",
+                        "remediated",
+                        "ownership_verified",
+                        "other"
+                      ]
+                    },
+                    "statement": { "type": "string" },
+                    "idempotencyKey": { "type": "string" },
+                    "reviewerId": { "type": ["string", "null"] },
+                    "decisionReasonCode": {
+                      "type": ["string", "null"],
+                      "enum": [
+                        "appeal_upheld",
+                        "remediation_verified",
+                        "policy_violation_confirmed",
+                        "insufficient_evidence",
+                        "duplicate_appeal",
+                        "other",
+                        null
+                      ]
+                    },
+                    "decisionNote": { "type": ["string", "null"] },
+                    "decidedAt": { "type": ["string", "null"], "format": "date-time" },
+                    "withdrawnAt": { "type": ["string", "null"], "format": "date-time" },
+                    "version": { "type": "integer", "minimum": 1 },
+                    "createdAt": { "type": "string", "format": "date-time" },
+                    "updatedAt": { "type": "string", "format": "date-time" }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded. The client must wait before retrying. See Retry-After header.",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/resources/{id}/appeals/{appealId}/review": {
+      "post": {
+        "operationId": "reviewResourceAppeal",
+        "summary": "Reviewer only: mark an open appeal under review. The resource stays quarantined.",
+        "tags": ["resources"],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "reasonCode": {
+                    "type": "string",
+                    "enum": [
+                      "factual_error",
+                      "policy_misapplied",
+                      "remediated",
+                      "ownership_verified",
+                      "other"
+                    ]
+                  },
+                  "note": { "type": "string", "maxLength": 2000 },
+                  "idempotencyKey": { "type": "string", "minLength": 8, "maxLength": 128 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              },
+              "cache-control": {
+                "description": "Cache-Control for an authorization-specific response: private, no-store. The response varies by credentials and must not be stored by shared caches.",
+                "schema": { "type": "string" }
+              },
+              "vary": {
+                "description": "Vary: X-Api-Key. The response depends on the seller API key presented, so caches must not share it across credentials.",
+                "schema": { "type": "string" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "resourceId",
+                    "sellerId",
+                    "status",
+                    "reasonCode",
+                    "statement",
+                    "version",
+                    "createdAt",
+                    "updatedAt"
+                  ],
+                  "properties": {
+                    "id": { "type": "string" },
+                    "resourceId": { "type": "string" },
+                    "sellerId": { "type": "string" },
+                    "status": {
+                      "type": "string",
+                      "enum": ["submitted", "under_review", "accepted", "rejected", "withdrawn"],
+                      "description": "Appeal lifecycle. accepted, rejected, and withdrawn are terminal. Submitting, reviewing, rejecting, or withdrawing never republishes the resource; only accepted restores its pre-quarantine status."
+                    },
+                    "reasonCode": {
+                      "type": "string",
+                      "enum": [
+                        "factual_error",
+                        "policy_misapplied",
+                        "remediated",
+                        "ownership_verified",
+                        "other"
+                      ]
+                    },
+                    "statement": { "type": "string" },
+                    "idempotencyKey": { "type": "string" },
+                    "reviewerId": { "type": ["string", "null"] },
+                    "decisionReasonCode": {
+                      "type": ["string", "null"],
+                      "enum": [
+                        "appeal_upheld",
+                        "remediation_verified",
+                        "policy_violation_confirmed",
+                        "insufficient_evidence",
+                        "duplicate_appeal",
+                        "other",
+                        null
+                      ]
+                    },
+                    "decisionNote": { "type": ["string", "null"] },
+                    "decidedAt": { "type": ["string", "null"], "format": "date-time" },
+                    "withdrawnAt": { "type": ["string", "null"], "format": "date-time" },
+                    "version": { "type": "integer", "minimum": 1 },
+                    "createdAt": { "type": "string", "format": "date-time" },
+                    "updatedAt": { "type": "string", "format": "date-time" }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded. The client must wait before retrying. See Retry-After header.",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "error"],
+                  "properties": {
+                    "ok": { "type": "boolean", "enum": [false] },
+                    "error": {
+                      "type": "object",
+                      "required": ["code", "message"],
+                      "properties": {
+                        "code": { "type": "string" },
+                        "message": { "type": "string" },
+                        "details": { "type": "object", "additionalProperties": true }
+                      }
+                    },
+                    "requestId": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/resources/{id}/appeals/{appealId}/decision": {
+      "post": {
+        "operationId": "decideResourceAppeal",
+        "summary": "Reviewer only: accept or reject an open appeal. Accepted restores the pre-quarantine status; rejected leaves the resource quarantined. Concurrent decisions: exactly one wins, the other receives 409 (or the original result when replaying its idempotency key).",
+        "tags": ["resources"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["decision", "reasonCode"],
+                "properties": {
+                  "decision": { "type": "string", "enum": ["accepted", "rejected"] },
+                  "reasonCode": {
+                    "type": "string",
+                    "enum": [
+                      "appeal_upheld",
+                      "remediation_verified",
+                      "policy_violation_confirmed",
+                      "insufficient_evidence",
+                      "duplicate_appeal",
+                      "other"
+                    ]
+                  },
+                  "note": { "type": "string", "maxLength": 2000 },
+                  "idempotencyKey": { "type": "string", "minLength": 8, "maxLength": 128 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "headers": {
+              "x-ratelimit-limit": {
+                "description": "Maximum number of requests allowed in the current rate limit window.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-remaining": {
+                "description": "Number of requests remaining in the current rate limit window. Zero means limit reached.",
+                "schema": { "type": "integer" }
+              },
+              "x-ratelimit-reset": {
+                "description": "ISO 8601 timestamp when the current rate limit window resets.",
+                "schema": { "type": "string", "format": "date-time" }
+              },
+              "retry-after": {
+                "description": "Number of seconds to wait before retrying. Only present in 429 responses. Per RFC 6585.",
+                "schema": { "type": "integer", "minimum": 1 }
+              },
+              "cache-control": {
+                "description": "Cache-Control for an authorization-specific response: private, no-store. The response varies by credentials and must not be stored by shared caches.",
+                "schema": { "type": "string" }
+              },
+              "vary": {
+                "description": "Vary: X-Api-Key. The response depends on the seller API key presented, so caches must not share it across credentials.",
+                "schema": { "type": "string" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "resourceId",
+                    "sellerId",
+                    "status",
+                    "reasonCode",
+                    "statement",
+                    "version",
+                    "createdAt",
+                    "updatedAt"
+                  ],
+                  "properties": {
+                    "id": { "type": "string" },
+                    "resourceId": { "type": "string" },
+                    "sellerId": { "type": "string" },
+                    "status": {
+                      "type": "string",
+                      "enum": ["submitted", "under_review", "accepted", "rejected", "withdrawn"],
+                      "description": "Appeal lifecycle. accepted, rejected, and withdrawn are terminal. Submitting, reviewing, rejecting, or withdrawing never republishes the resource; only accepted restores its pre-quarantine status."
+                    },
+                    "reasonCode": {
+                      "type": "string",
+                      "enum": [
+                        "factual_error",
+                        "policy_misapplied",
+                        "remediated",
+                        "ownership_verified",
+                        "other"
+                      ]
+                    },
+                    "statement": { "type": "string" },
+                    "idempotencyKey": { "type": "string" },
+                    "reviewerId": { "type": ["string", "null"] },
+                    "decisionReasonCode": {
+                      "type": ["string", "null"],
+                      "enum": [
+                        "appeal_upheld",
+                        "remediation_verified",
+                        "policy_violation_confirmed",
+                        "insufficient_evidence",
+                        "duplicate_appeal",
+                        "other",
+                        null
+                      ]
+                    },
+                    "decisionNote": { "type": ["string", "null"] },
+                    "decidedAt": { "type": ["string", "null"], "format": "date-time" },
+                    "withdrawnAt": { "type": ["string", "null"], "format": "date-time" },
+                    "version": { "type": "integer", "minimum": 1 },
+                    "createdAt": { "type": "string", "format": "date-time" },
+                    "updatedAt": { "type": "string", "format": "date-time" }
+                  }
+                }
+              }
             }
           },
           "429": {

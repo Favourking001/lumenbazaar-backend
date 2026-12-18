@@ -376,4 +376,25 @@ describe("loadConfig", () => {
     expect(pubnetAsset.kind).toBe("usdc");
     expect(pubnetAsset.isTestOnly).toBe(false);
   });
+
+  it("bounds the compiled-schema cache by default and from the environment", () => {
+    expect(loadConfig({}).catalog.schemaCache).toEqual({
+      maxEntries: 256,
+      maxBytes: 4 * 1024 * 1024,
+      ttlMs: 5 * 60 * 1000
+    });
+    expect(
+      loadConfig({
+        SCHEMA_CACHE_MAX_ENTRIES: "16",
+        SCHEMA_CACHE_MAX_BYTES: "65536",
+        SCHEMA_CACHE_TTL_MS: "1000"
+      }).catalog.schemaCache
+    ).toEqual({ maxEntries: 16, maxBytes: 65_536, ttlMs: 1_000 });
+    // Hard ceilings keep a misconfiguration from unbounding process memory.
+    expect(() => loadConfig({ SCHEMA_CACHE_MAX_ENTRIES: "10001" })).toThrow(ZodError);
+    expect(() => loadConfig({ SCHEMA_CACHE_MAX_BYTES: String(64 * 1024 * 1024 + 1) })).toThrow(
+      ZodError
+    );
+    expect(() => loadConfig({ SCHEMA_CACHE_TTL_MS: "0" })).toThrow(ZodError);
+  });
 });

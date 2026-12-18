@@ -24,7 +24,11 @@ export async function handleResourceIndexing(
     resolveSellerStatus?: SellerStatusResolver;
   } = {}
 ) {
-  const { resourceId, versionId } = job.data;
+  // Jobs arrive wrapped in the versioned envelope; direct calls pass the
+  // payload itself. Accept both so repair jobs enqueued through the queue
+  // helpers are processed identically to direct invocations.
+  const data = ((job.data as { payload?: unknown }).payload ?? job.data) as ResourceIndexingJobData;
+  const { resourceId, versionId } = data;
 
   try {
     const db = dependencies.db ?? getPrismaClient();
@@ -116,13 +120,13 @@ export async function handleResourceIndexing(
         status: "failed",
         reason: errorMsg,
         metadata: {
-          versionId: job.data.versionId,
+          versionId: data.versionId,
           error: errorMsg
         }
       };
 
-      if (job.data.resourceId) {
-        failureData.resourceId = job.data.resourceId;
+      if (data.resourceId) {
+        failureData.resourceId = data.resourceId;
       }
 
       await db.catalogEvent.create({
@@ -137,7 +141,7 @@ export async function handleResourceIndexing(
   }
 }
 
-function buildSearchBody(resource: {
+export function buildSearchBody(resource: {
   name: string;
   description: string;
   type: string;
@@ -163,7 +167,7 @@ function buildSearchBody(resource: {
     .toLowerCase();
 }
 
-function buildRankingFields(resource: {
+export function buildRankingFields(resource: {
   inputSchema: unknown;
   outputSchema: unknown;
   type: string;

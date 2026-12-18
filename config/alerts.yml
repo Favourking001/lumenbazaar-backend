@@ -15,6 +15,24 @@ groups:
           severity: critical
         annotations:
           runbook: docs/operations/payment-incidents.md#signer-failure
+      - alert: LumenBazaarWorkerClockSkewExceeded
+        expr: lumenbazaar_worker_clock_skew_alert_active == 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Worker clock skew exceeds threshold on {{ $labels.network }}
+          description: Worker wall-clock has drifted beyond the operational threshold against Stellar ledger time. Issue #221.
+          runbook: docs/operations/payment-incidents.md#clock-skew
+      - alert: LumenBazaarWorkerClockSkewMeasurementFailed
+        expr: lumenbazaar_worker_clock_skew_status{status="unknown"} == 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Unable to measure worker clock skew on {{ $labels.network }}
+          description: Worker clock skew measurement is unavailable; cannot correlate worker time with ledger time.
+          runbook: docs/operations/payment-incidents.md#clock-skew-measurement-failed
       - alert: LumenBazaarSettlementStuck
         expr: lumenbazaar_stuck_settlements > 0
         for: 10m
@@ -49,3 +67,30 @@ groups:
           severity: warning
         annotations:
           runbook: docs/operations/payment-incidents.md#queue-backlog
+      - alert: LumenBazaarWorkerQueueDepthHigh
+        expr: lumenbazaar_worker_queue_depth{queue=~"settlement-confirmation|resource-indexing|search-sync", state="waiting"} > 500
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: High queue depth on {{ $labels.queue }} queue
+          description: The {{ $labels.queue }} queue has accumulated more than 500 waiting jobs, indicating processing bottleneck or backlog.
+          runbook: docs/operations/payment-incidents.md#worker-queue-backlog
+      - alert: LumenBazaarWorkerOldestJobAgeHigh
+        expr: lumenbazaar_worker_oldest_job_age_seconds{queue=~"settlement-confirmation|resource-indexing|search-sync"} > 300
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Oldest job in {{ $labels.queue }} queue exceeds 5 minutes
+          description: The oldest job in {{ $labels.queue }} queue has been waiting for more than 5 minutes, indicating queue congestion or processing delays.
+          runbook: docs/operations/payment-incidents.md#worker-queue-age
+      - alert: LumenBazaarWorkerProcessingLatencyHigh
+        expr: histogram_quantile(0.95, rate(lumenbazaar_worker_processing_duration_seconds_bucket{queue=~"settlement-confirmation|search-sync"}[5m])) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: High job processing latency on {{ $labels.queue }} queue (p95)
+          description: 95th percentile job processing duration on {{ $labels.queue }} queue exceeds 10 seconds, indicating performance degradation.
+          runbook: docs/operations/payment-incidents.md#worker-processing-latency

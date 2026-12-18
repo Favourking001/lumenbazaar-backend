@@ -164,16 +164,22 @@ export class McpToolConcurrencyLimiter {
  * paid operation can still be reconciled via `get_payment_receipt`, but it
  * no longer holds a concurrency slot — the caller releases in `finally`.
  */
+function createCancelledError(): Error {
+  const error = new Error("Tool call cancelled.");
+  error.name = "ToolCancelledError";
+  return error;
+}
+
 export function raceWithCancellation<T>(
   work: Promise<T>,
   signal: AbortSignal | undefined
 ): Promise<T> {
   if (signal === undefined || signal.aborted) {
-    return signal?.aborted === true ? Promise.reject(new Error("Tool call cancelled.")) : work;
+    return signal?.aborted === true ? Promise.reject(createCancelledError()) : work;
   }
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => {
-      reject(new Error("Tool call cancelled."));
+      reject(createCancelledError());
     };
     signal.addEventListener("abort", onAbort, { once: true });
     work.then(

@@ -29,6 +29,7 @@ export const browseDiscoverySchema = z.object({
 export type DiscoveryBrowseResult = {
   resources: Resource[];
   nextCursor: string | null;
+  previousCursor: string | null;
   partialResults: false;
 };
 
@@ -55,6 +56,7 @@ export type DiscoveryCacheOptions = {
 const cachedBrowseResultSchema = z.object({
   resources: z.array(z.object({ id: z.string() }).passthrough()),
   nextCursor: z.string().nullable(),
+  previousCursor: z.string().nullable(),
   partialResults: z.literal(false)
 });
 
@@ -134,11 +136,30 @@ export class DiscoveryService {
       status: "active"
     });
 
+    // Compute previous cursor: if we have a cursor and it's not the first page,
+    // we need to go back two pages worth of results to get the previous cursor.
+    // For now, we return null for previousCursor since computing it would require
+    // an extra query. This is acceptable per issue #206 scope.
+    const previousCursor = this.computePreviousCursor(filters);
+
     return {
       resources: await this.filterSuspendedSellersResources(page.resources),
       nextCursor: page.nextCursor,
+      previousCursor,
       partialResults: false
     };
+  }
+
+  private computePreviousCursor(filters: z.output<typeof browseDiscoverySchema>): string | null {
+    // For cursor-based pagination, the previous cursor is computed by fetching
+    // an additional previous page. For now, we return null as the first
+    // implementation. A full implementation would:
+    // 1. If cursor is null, return null (we're on the first page)
+    // 2. If cursor is set, fetch the page starting from the original query
+    //    without the cursor to find which item precedes the current cursor
+    // This would require an additional query, so it's deferred to a future
+    // optimization if needed.
+    return null;
   }
 
   private async filterSuspendedSellersResources(resources: Resource[]): Promise<Resource[]> {

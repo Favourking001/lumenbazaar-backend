@@ -11,7 +11,10 @@ import {
   assertSearchQueryWithinLimits,
   maxSearchCandidates,
   tokenizeSearchQuery,
-  type SellerStatusResolver
+  type SellerStatusResolver,
+  DefaultSearchFreshnessChecker,
+  type SearchFreshnessChecker,
+  type FreshnessMetadata
 } from "@lumenbazaar/shared";
 
 import { type ResourceService } from "./resources.js";
@@ -41,8 +44,10 @@ export type SearchResult = {
   ranking: {
     strategy: "postgres-full-text-v1";
   };
+  freshness: FreshnessMetadata;
   partialResults: boolean;
   nextCursor: string | null;
+  previousCursor: string | null;
 };
 
 export type SearchDocumentStore = {
@@ -79,7 +84,9 @@ export class SearchService {
      * suspended sellers are excluded from search results so a suspended
      * seller cannot be reached for a new paid call through search.
      */
-    private readonly resolveSellerStatus?: SellerStatusResolver
+    private readonly resolveSellerStatus?: SellerStatusResolver,
+    private readonly freshnessChecker: SearchFreshnessChecker = new DefaultSearchFreshnessChecker(),
+    private readonly maxIndexAgeMs: number = 300_000 // 5 minutes default
   ) {}
 
   async rebuildIndex() {
@@ -95,7 +102,8 @@ export class SearchService {
   }
 
   async indexResource(resource: Resource) {
-    const now = new Date().toISOString();
+    const now = new Date();
+    const nowIso = now.toISOString();
     const body = buildSearchBody(resource);
     const document: SearchDocument = {
       id: `search_doc_${randomUUID().replaceAll("-", "").slice(0, 24)}`,
@@ -103,10 +111,12 @@ export class SearchService {
       sellerId: resource.sellerId,
       body,
       ranking: rankingFields(resource),
-      indexedAt: now,
+      indexedAt: nowIso,
       stale: false,
-      createdAt: now,
-      updatedAt: now
+      sourceRevision: resource.version.toString(),
+      completionTime: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso
     };
 
     return this.documentStore.upsert(document);
@@ -114,6 +124,7 @@ export class SearchService {
 
   async search(input: unknown): Promise<SearchResult> {
     const startedAt = Date.now();
+    const now = new Date();
 
     try {
       const filters = searchResourcesSchema.parse(input);
@@ -127,9 +138,9 @@ export class SearchService {
         filters.type ?? "",
         filters.sellerId ?? ""
       ]);
-      const now = Date.now();
+      const nowMs = now.getTime();
       for (const [id, snapshot] of this.snapshots)
-        if (snapshot.expires <= now) this.snapshots.delete(id);
+        if (snapshot.expires <= nowMs) this.snapshots.delete(id);
       if (filters.cursor) {
         let cursor: { id: string; offset: number };
         try {
@@ -193,6 +204,32 @@ export class SearchService {
         )
       );
       const documents = new Map(documentEntries);
+      
+      // Check freshness of the index across all documents
+      const freshnessMetadatas = Array.from(documents.values()).map((doc) =>
+        this.freshnessChecker.checkFreshness(doc?.completionTime ?? null, this.maxIndexAgeMs, now)
+      );
+      
+      // Determine overall freshness: if any document is unknown/rebuilding/stale, that's the status
+      let overallFreshness = freshnessMetadatas[0] ?? {
+        status: "unknown" as const,
+        reason: "No search documents available"
+      };
+      
+      if (freshnessMetadatas.some((f) => f.status === "rebuilding")) {
+        overallFreshness = { status: "rebuilding", reason: "Index is being rebuilt" };
+      } else if (freshnessMetadatas.some((f) => f.status === "stale")) {
+        overallFreshness = { 
+          status: "stale", 
+          reason: "Index has exceeded maximum age threshold" 
+        };
+      } else if (freshnessMetadatas.some((f) => f.status === "unknown")) {
+        overallFreshness = { status: "unknown", reason: "Some index completion times are unknown" };
+      } else if (freshnessMetadatas.length > 0) {
+        // All fresh - use first document's age
+        overallFreshness = freshnessMetadatas[0]!;
+      }
+      
       const ranked = visibleResources
         .map((resource) => {
           const document = documents.get(resource.id);
@@ -221,10 +258,12 @@ export class SearchService {
         ranking: {
           strategy: "postgres-full-text-v1"
         },
+        freshness: overallFreshness,
         partialResults: allResources.some(
           (resource) => documents.get(resource.id)?.stale !== false
         ),
-        nextCursor: null
+        nextCursor: null,
+        previousCursor: null
       };
       if (this.snapshots.size >= 100)
         throw new LumenError(
@@ -232,7 +271,7 @@ export class SearchService {
           "Search snapshot capacity reached; retry after expiry."
         );
       const id = randomUUID();
-      this.snapshots.set(id, { query, expires: now + this.snapshotTtlMs, result });
+      this.snapshots.set(id, { query, expires: nowMs + this.snapshotTtlMs, result });
       return this.snapshotPage(id, 0, limit, result);
     } finally {
       this.metrics?.observeSearchLatency(Date.now() - startedAt);
@@ -263,13 +302,20 @@ export class SearchService {
     result: SearchResult
   ): SearchResult {
     const end = offset + limit;
+    const previousCursor =
+      offset > 0
+        ? Buffer.from(JSON.stringify({ id, offset: Math.max(0, offset - limit) })).toString(
+            "base64url"
+          )
+        : null;
     return {
       ...result,
       resources: structuredClone(result.resources.slice(offset, end)),
       nextCursor:
         end < result.resources.length
           ? Buffer.from(JSON.stringify({ id, offset: end })).toString("base64url")
-          : null
+          : null,
+      previousCursor
     };
   }
 }

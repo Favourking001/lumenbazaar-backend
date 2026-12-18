@@ -25,6 +25,7 @@ export const testSeller = {
   walletAddress: "GDZST3XVCDTUJ76ZAV2HA72KYRTYKYI6YLJVMQ5DNPMJR7BKQW5EBXM",
   domain: "test.example.com",
   domainVerifiedAt: new Date().toISOString(),
+  domainVerificationExpiresAt: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
   createdAt: new Date().toISOString(),
   updatedAt: new Date().toISOString()
 };

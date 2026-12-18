@@ -2,6 +2,7 @@ import { ZodError } from "zod";
 
 import {
   type AppConfig,
+  CompiledSchemaCache,
   type ErrorCode,
   type JsonObject,
   LumenError,
@@ -29,11 +30,27 @@ export type CatalogValidationResult = {
   errors: CatalogValidationIssue[];
 };
 
+export type CatalogValidationServiceOptions = {
+  /** Shared compiled-schema cache; defaults to one bounded by config. */
+  schemaCache?: CompiledSchemaCache;
+};
+
 export class CatalogValidationService {
+  private readonly schemaCache: CompiledSchemaCache;
+
   constructor(
     private readonly config: AppConfig,
-    private readonly sellerService: SellerService
-  ) {}
+    private readonly sellerService: SellerService,
+    options: CatalogValidationServiceOptions = {}
+  ) {
+    this.schemaCache =
+      options.schemaCache ?? new CompiledSchemaCache(config?.catalog?.schemaCache ?? {});
+  }
+
+  /** Bounded hit/miss/rejection metrics for the compiled-schema cache. */
+  schemaCacheMetrics() {
+    return this.schemaCache.metrics();
+  }
 
   async validate(input: unknown): Promise<CatalogValidationResult> {
     const warnings: CatalogValidationIssue[] = [];
@@ -58,11 +75,11 @@ export class CatalogValidationService {
         pushLumenError(error, errors, ["resource", "url"]);
       }
 
-      if (seller.domainVerifiedAt === null) {
+      if (!this.sellerService.isDomainVerificationCurrent(seller)) {
         errors.push(
           issue(
             "SELLER_DOMAIN_UNVERIFIED",
-            "Catalog publication requires verified seller domain ownership.",
+            "Catalog publication requires current (unexpired) verified seller domain ownership.",
             ["sellerId"]
           )
         );
@@ -153,16 +170,23 @@ export class CatalogValidationService {
     errors: CatalogValidationIssue[],
     warnings: CatalogValidationIssue[]
   ) {
-    for (const [value, label, maxBytes, path] of [
-      [inputSchema, "Input schema", 64 * 1024, ["resource", "inputSchema"]],
-      [outputSchema, "Output schema", 64 * 1024, ["resource", "outputSchema"]],
-      [extensions, "Resource extensions", 32 * 1024, ["resource", "extensions"]]
+    // Input/output schemas go through the bounded compiled-schema cache:
+    // validated before caching, reused only for the identical canonical
+    // revision. Extensions are not schemas and keep the plain safety walk.
+    for (const [value, label, path] of [
+      [inputSchema, "Input schema", ["resource", "inputSchema"]],
+      [outputSchema, "Output schema", ["resource", "outputSchema"]]
     ] as const) {
       try {
-        assertCatalogJsonSafe(value, label, maxBytes);
+        this.schemaCache.compile(value, label);
       } catch (error) {
         pushLumenError(error, errors, [...path]);
       }
+    }
+    try {
+      assertCatalogJsonSafe(extensions, "Resource extensions", 32 * 1024);
+    } catch (error) {
+      pushLumenError(error, errors, ["resource", "extensions"]);
     }
 
     if (inputSchema.type !== "object") {
