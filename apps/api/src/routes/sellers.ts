@@ -1,8 +1,15 @@
 import { type FastifyInstance, type FastifyRequest } from "fastify";
 import { z } from "zod";
 
-import { LumenError, type SellerApiKeyPrincipal } from "@lumenbazaar/shared";
+import {
+  type CursorBindingContext,
+  LumenError,
+  MAX_CURSOR_TOKEN_LENGTH,
+  type SellerApiKeyPrincipal,
+  type SignedCursorCodec
+} from "@lumenbazaar/shared";
 
+import { createApiCursorCodec, sealRouteCursor, unsealRouteCursor } from "../http/cursors.js";
 import { parseBody, parseParams, parseQuery } from "../http/validation.js";
 import { SellerApiKeyService } from "../services/sellerApiKeys.js";
 import {
@@ -15,6 +22,7 @@ export type SellerRouteOptions = {
   sellerService?: SellerService;
   sellerApiKeyService?: SellerApiKeyService;
   sellerApiKeyUsageService?: SellerApiKeyUsageService;
+  cursorCodec?: SignedCursorCodec;
 };
 
 const usageWindowQuery = {
@@ -28,6 +36,7 @@ export function registerSellerRoutes(app: FastifyInstance, options: SellerRouteO
   const sellerApiKeyService = options.sellerApiKeyService ?? new SellerApiKeyService();
   const sellerApiKeyUsageService =
     options.sellerApiKeyUsageService ?? new SellerApiKeyUsageService();
+  const cursorCodec = options.cursorCodec ?? createApiCursorCodec();
 
   app.post("/v1/sellers", async (request) =>
     sellerService.createSeller(parseBody(request, z.unknown()))
@@ -109,19 +118,35 @@ export function registerSellerRoutes(app: FastifyInstance, options: SellerRouteO
       z.object({
         ...usageWindowQuery,
         outcome: z.enum(SELLER_API_KEY_USAGE_OUTCOMES).optional(),
-        cursor: z.string().min(1).max(512).optional(),
+        cursor: z.string().min(1).max(MAX_CURSOR_TOKEN_LENGTH).optional(),
         limit: z.coerce.number().int().min(1).max(100).optional()
       })
     );
     await sellerService.getSeller(params.sellerId);
-    return sellerApiKeyUsageService.listUsage(params.sellerId, {
+    const binding: CursorBindingContext = {
+      endpoint: "/v1/sellers/:sellerId/api-keys/usage",
+      filters: {
+        sellerId: params.sellerId,
+        keyId: query.keyId,
+        outcome: query.outcome,
+        from: query.from,
+        to: query.to
+      },
+      sort: "createdAt:desc,id:desc"
+    };
+    const innerCursor = unsealRouteCursor(cursorCodec, query.cursor, binding);
+    const result = await sellerApiKeyUsageService.listUsage(params.sellerId, {
       ...(query.keyId === undefined ? {} : { keyId: query.keyId }),
       ...(query.outcome === undefined ? {} : { outcome: query.outcome }),
       ...(query.from === undefined ? {} : { from: new Date(query.from) }),
       ...(query.to === undefined ? {} : { to: new Date(query.to) }),
-      ...(query.cursor === undefined ? {} : { cursor: query.cursor }),
+      ...(innerCursor === undefined ? {} : { cursor: innerCursor }),
       ...(query.limit === undefined ? {} : { limit: query.limit })
     });
+    return {
+      ...result,
+      nextCursor: sealRouteCursor(cursorCodec, result.nextCursor, binding)
+    };
   });
 
   /**

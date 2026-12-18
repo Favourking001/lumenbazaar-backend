@@ -1,7 +1,13 @@
 import { type FastifyError, type FastifyInstance } from "fastify";
 import { ZodError } from "zod";
 
-import { LumenError, failure, mapInfrastructureError, toPublicError } from "@lumenbazaar/shared";
+import {
+  LumenCursorError,
+  LumenError,
+  failure,
+  mapInfrastructureError,
+  toPublicError
+} from "@lumenbazaar/shared";
 
 export function registerErrorHandling(app: FastifyInstance) {
   app.setNotFoundHandler(async (request, reply) => {
@@ -19,6 +25,21 @@ export function registerErrorHandling(app: FastifyInstance) {
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof LumenError) {
       return reply.status(error.statusCode).send(failure(toPublicError(error), request.id));
+    }
+
+    if (error instanceof LumenCursorError) {
+      return reply.status(400).send(
+        failure(
+          {
+            code: "VALIDATION_FAILED",
+            message: error.message,
+            details: {
+              reason: error.reason
+            }
+          },
+          request.id
+        )
+      );
     }
 
     if (error instanceof ZodError || isFastifyValidationError(error)) {
