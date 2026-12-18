@@ -9,7 +9,13 @@ import {
 } from "@lumenbazaar/shared";
 import { settlementReconciliationJobId } from "@lumenbazaar/stellar-payments";
 
-import { createBullMqQueue, queueNames } from "./queues.js";
+import { createBullMqQueue, queueNames, type QueueName } from "./queues.js";
+import {
+  type BudgetConsumptionKind,
+  type LineageRetryBudgetStore,
+  RetryBudgetExhaustedError,
+  routeExhaustedWorkflow
+} from "./retryBudget.js";
 import { type SettlementConfirmationJobData } from "./workers/settlementConfirmation.js";
 import { type ResourceIndexingJobData } from "./workers/resourceIndexing.js";
 import { type SearchSyncJobData } from "./workers/searchSync.js";
@@ -76,6 +82,86 @@ export function createJobQueues(config: AppConfig): JobQueues {
   };
 }
 
+export type EnqueueRetryBudgetOptions = {
+  store: LineageRetryBudgetStore;
+  deadLetterQueue?: Pick<Queue, "add">;
+  kind?: BudgetConsumptionKind;
+  limit?: number;
+  attemptNumber?: number;
+  onMarkSettlementReconciliation?: (params: {
+    paymentAttemptId: string;
+    settlementId?: string;
+    reason: string;
+  }) => Promise<void>;
+};
+
+/**
+ * Enforce workflow-level retry budget before enqueuing a child, retry, or
+ * recovery job. If the lineage budget is exhausted, routes the workflow to a
+ * stable dead-letter or settlement-reconciliation state and throws
+ * {@link RetryBudgetExhaustedError}.
+ */
+export async function enforceEnqueueRetryBudget(params: {
+  budget?: EnqueueRetryBudgetOptions | undefined;
+  lineageId?: string | undefined;
+  parentJobId?: string | undefined;
+  jobId: string;
+  queueName: QueueName;
+  jobName: string;
+  payload: Record<string, unknown>;
+  traceparent?: string | undefined;
+}): Promise<void> {
+  if (params.budget === undefined) {
+    return;
+  }
+  const lineageId = params.lineageId ?? getLineageId();
+  if (lineageId === undefined) {
+    return;
+  }
+
+  const kind: BudgetConsumptionKind =
+    params.budget.kind ?? (params.parentJobId !== undefined ? "child" : "initial");
+
+  const result = await params.budget.store.consume({
+    lineageId,
+    jobId: params.jobId,
+    queueName: params.queueName,
+    kind,
+    ...(params.budget.attemptNumber === undefined
+      ? {}
+      : { attemptNumber: params.budget.attemptNumber }),
+    ...(params.budget.limit === undefined ? {} : { limit: params.budget.limit })
+  });
+
+  if (!result.allowed) {
+    const routed = await routeExhaustedWorkflow({
+      store: params.budget.store,
+      ...(params.budget.deadLetterQueue === undefined
+        ? {}
+        : { deadLetterQueue: params.budget.deadLetterQueue }),
+      lineageId,
+      ...(params.parentJobId === undefined ? {} : { parentJobId: params.parentJobId }),
+      sourceJobId: params.jobId,
+      sourceQueue: params.queueName,
+      jobName: params.jobName,
+      payload: params.payload,
+      state: result.state,
+      ...(params.traceparent === undefined ? {} : { traceparent: params.traceparent }),
+      ...(params.budget.onMarkSettlementReconciliation === undefined
+        ? {}
+        : { onMarkSettlementReconciliation: params.budget.onMarkSettlementReconciliation })
+    });
+
+    throw new RetryBudgetExhaustedError({
+      lineageId,
+      limit: result.state.limit,
+      consumed: result.state.consumed,
+      routedState: routed.routedState,
+      settlementAmbiguityPreserved: routed.settlementAmbiguityPreserved
+    });
+  }
+}
+
 export async function enqueueSettlementConfirmation(
   queue: Queue,
   data: SettlementConfirmationJobData,
@@ -83,14 +169,27 @@ export async function enqueueSettlementConfirmation(
     delayMs = 5000,
     maxAttempts = 8,
     lineageId,
-    parentJobId
+    parentJobId,
+    retryBudget
   }: {
     delayMs?: number;
     maxAttempts?: number;
     lineageId?: string;
     parentJobId?: string;
+    retryBudget?: EnqueueRetryBudgetOptions;
   } = {}
 ) {
+  const resolvedJobId = settlementReconciliationJobId(data.paymentAttemptId);
+  await enforceEnqueueRetryBudget({
+    ...(retryBudget === undefined ? {} : { budget: retryBudget }),
+    ...(lineageId === undefined ? {} : { lineageId }),
+    ...(parentJobId === undefined ? {} : { parentJobId }),
+    jobId: resolvedJobId,
+    queueName: queueNames.settlementConfirmation,
+    jobName: "settlement-confirmation",
+    payload: data as unknown as Record<string, unknown>,
+    ...(getTraceparent() === undefined ? {} : { traceparent: getTraceparent() })
+  });
   const envelope = createEnvelopeWithTraceparent(
     data,
     schemaIds.settlementConfirmation,
@@ -98,7 +197,7 @@ export async function enqueueSettlementConfirmation(
     parentJobId
   );
   return queue.add("settlement-confirmation", envelope, {
-    jobId: settlementReconciliationJobId(data.paymentAttemptId),
+    jobId: resolvedJobId,
     delay: delayMs,
     attempts: maxAttempts,
     backoff: {
@@ -119,7 +218,8 @@ export async function enqueueResourceIndexing(
     jobId,
     removeOnComplete = true,
     lineageId,
-    parentJobId
+    parentJobId,
+    retryBudget
   }: {
     delayMs?: number;
     maxAttempts?: number;
@@ -127,8 +227,19 @@ export async function enqueueResourceIndexing(
     removeOnComplete?: boolean | number;
     lineageId?: string;
     parentJobId?: string;
+    retryBudget?: EnqueueRetryBudgetOptions;
   } = {}
 ) {
+  await enforceEnqueueRetryBudget({
+    ...(retryBudget === undefined ? {} : { budget: retryBudget }),
+    ...(lineageId === undefined ? {} : { lineageId }),
+    ...(parentJobId === undefined ? {} : { parentJobId }),
+    jobId: jobId ?? `resource-indexing-${data.resourceId}`,
+    queueName: queueNames.resourceIndexing,
+    jobName: "resource-indexing",
+    payload: data as unknown as Record<string, unknown>,
+    ...(getTraceparent() === undefined ? {} : { traceparent: getTraceparent() })
+  });
   const envelope = createEnvelopeWithTraceparent(
     data,
     schemaIds.resourceIndexing,
@@ -156,7 +267,8 @@ export async function enqueueSearchSync(
     jobId,
     removeOnComplete = true,
     lineageId,
-    parentJobId
+    parentJobId,
+    retryBudget
   }: {
     delayMs?: number;
     maxAttempts?: number;
@@ -164,8 +276,19 @@ export async function enqueueSearchSync(
     removeOnComplete?: boolean | number;
     lineageId?: string;
     parentJobId?: string;
+    retryBudget?: EnqueueRetryBudgetOptions;
   } = {}
 ) {
+  await enforceEnqueueRetryBudget({
+    ...(retryBudget === undefined ? {} : { budget: retryBudget }),
+    ...(lineageId === undefined ? {} : { lineageId }),
+    ...(parentJobId === undefined ? {} : { parentJobId }),
+    jobId: jobId ?? `search-sync-${data.action}`,
+    queueName: queueNames.searchSync,
+    jobName: "search-sync",
+    payload: data as unknown as Record<string, unknown>,
+    ...(getTraceparent() === undefined ? {} : { traceparent: getTraceparent() })
+  });
   const envelope = createEnvelopeWithTraceparent(
     data,
     schemaIds.searchSync,

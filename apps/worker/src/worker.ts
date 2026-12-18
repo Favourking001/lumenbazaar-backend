@@ -15,9 +15,24 @@ import {
   validateLineageIds
 } from "@lumenbazaar/shared";
 import { settlementReconciliationJobId } from "@lumenbazaar/stellar-payments";
-import { createBullMqConnection, createBullMqQueue, queueNames, type QueueName } from "./queues.js";
+import {
+  createBullMqConnection,
+  createBullMqQueue,
+  queueNames,
+  resolveLineageRetryBudget,
+  type QueueName
+} from "./queues.js";
+import {
+  type LineageRetryBudgetStore,
+  RedisLineageRetryBudgetStore,
+  enforceWorkerRetryBudget
+} from "./retryBudget.js";
 import { quarantineInvalidJob, handleQuarantineJob } from "./quarantine.js";
-import { createWorkerMetricsService, captureQueueMetrics, type WorkerMetricsService } from "./metrics.js";
+import {
+  createWorkerMetricsService,
+  captureQueueMetrics,
+  type WorkerMetricsService
+} from "./metrics.js";
 import { handleNetworkHealth, type NetworkHealthJobData } from "./workers/networkHealth.js";
 import { handleOutboxRelay, type OutboxRelayJobData } from "./workers/outboxRelay.js";
 import { handleOutboxCleanup, type OutboxCleanupJobData } from "./workers/outboxCleanup.js";
@@ -41,10 +56,7 @@ import {
   type StalePaymentCleanupJobData
 } from "./workers/stalePaymentCleanup.js";
 import { handleResourcePurge, type ResourcePurgeJobData } from "./workers/resourcePurge.js";
-import {
-  handleCatalogReindex,
-  type CatalogReindexJobData
-} from "./workers/catalogReindex.js";
+import { handleCatalogReindex, type CatalogReindexJobData } from "./workers/catalogReindex.js";
 
 async function traceWorkerJob(
   job: Job<Record<string, unknown>>,
@@ -239,10 +251,21 @@ export class BullMqWorkerBackend implements WorkerBackend {
   private readonly catalogReindexQueue: Queue;
   private readonly allQueues: Map<QueueName, Queue>;
   private readonly metricsService: WorkerMetricsService;
+  private readonly retryBudgetStore: LineageRetryBudgetStore;
+  private readonly lineageRetryBudget: number;
   private metricsInterval: NodeJS.Timer | null = null;
 
-  constructor(private readonly config: AppConfig) {
+  constructor(
+    private readonly config: AppConfig,
+    options: { retryBudgetStore?: LineageRetryBudgetStore; lineageRetryBudget?: number } = {}
+  ) {
     this.connection = createBullMqConnection(config);
+    this.lineageRetryBudget = options.lineageRetryBudget ?? resolveLineageRetryBudget();
+    this.retryBudgetStore =
+      options.retryBudgetStore ??
+      new RedisLineageRetryBudgetStore(this.connection, {
+        defaultLimit: this.lineageRetryBudget
+      });
     this.settlementQueue = createBullMqQueue(queueNames.settlementConfirmation, config);
     this.deadLetterQueue = createBullMqQueue(queueNames.deadLetter, config);
     this.resourceIndexingQueue = createBullMqQueue(queueNames.resourceIndexing, config);
@@ -265,19 +288,36 @@ export class BullMqWorkerBackend implements WorkerBackend {
       new Worker(
         queueNames.resourceIndexing,
         async (job: Job<Record<string, unknown>>) =>
-          traceWorkerJob(job, queueNames.resourceIndexing, async () => {
-            const payload = await validateJobPayload(
-              job,
-              queueNames.resourceIndexing,
-              this.deadLetterQueue
-            );
-            if (payload === null) return; // Job was quarantined
+          traceWorkerJob(
+            job,
+            queueNames.resourceIndexing,
+            async () => {
+              const payload = await validateJobPayload(
+                job,
+                queueNames.resourceIndexing,
+                this.deadLetterQueue
+              );
+              if (payload === null) return; // Job was quarantined
+              if (
+                !(await enforceWorkerRetryBudget({
+                  job,
+                  queueName: queueNames.resourceIndexing,
+                  payload,
+                  budgetStore: this.retryBudgetStore,
+                  deadLetterQueue: this.deadLetterQueue,
+                  budgetLimit: this.lineageRetryBudget
+                }))
+              ) {
+                return;
+              }
 
-            await handleResourceIndexing(job as Job<ResourceIndexingJobData>, {
-              resolveSellerStatus: resolveSellerStatusFromDb
-            });
-            this.recordProcessedJob(job, queueNames.resourceIndexing);
-          }, this.metricsService),
+              await handleResourceIndexing(job as Job<ResourceIndexingJobData>, {
+                resolveSellerStatus: resolveSellerStatusFromDb
+              });
+              this.recordProcessedJob(job, queueNames.resourceIndexing);
+            },
+            this.metricsService
+          ),
         {
           connection: this.connection
         }
@@ -288,20 +328,44 @@ export class BullMqWorkerBackend implements WorkerBackend {
     const settlementWorker = new Worker(
       queueNames.settlementConfirmation,
       async (job: Job<Record<string, unknown>>) =>
-        traceWorkerJob(job, queueNames.settlementConfirmation, async () => {
-          const payload = await validateJobPayload(
-            job,
-            queueNames.settlementConfirmation,
-            this.deadLetterQueue
-          );
-          if (payload === null) return; // Job was quarantined
+        traceWorkerJob(
+          job,
+          queueNames.settlementConfirmation,
+          async () => {
+            const payload = await validateJobPayload(
+              job,
+              queueNames.settlementConfirmation,
+              this.deadLetterQueue
+            );
+            if (payload === null) return; // Job was quarantined
+            if (
+              !(await enforceWorkerRetryBudget({
+                job,
+                queueName: queueNames.settlementConfirmation,
+                payload,
+                budgetStore: this.retryBudgetStore,
+                deadLetterQueue: this.deadLetterQueue,
+                budgetLimit: this.lineageRetryBudget,
+                onMarkSettlementReconciliation: async ({ reason }) => {
+                  await markReconciliationDeadLetter(
+                    getPrismaClient(),
+                    payload as unknown as SettlementConfirmationJobData,
+                    reason
+                  );
+                }
+              }))
+            ) {
+              return;
+            }
 
-          await handleSettlementConfirmation(
-            job as Job<SettlementConfirmationJobData>,
-            this.config
-          );
-          this.recordProcessedJob(job, queueNames.settlementConfirmation);
-        }, this.metricsService),
+            await handleSettlementConfirmation(
+              job as Job<SettlementConfirmationJobData>,
+              this.config
+            );
+            this.recordProcessedJob(job, queueNames.settlementConfirmation);
+          },
+          this.metricsService
+        ),
       {
         connection: this.connection
       }
@@ -318,25 +382,42 @@ export class BullMqWorkerBackend implements WorkerBackend {
       new Worker(
         queueNames.searchSync,
         async (job: Job<Record<string, unknown>>) =>
-          traceWorkerJob(job, queueNames.searchSync, async () => {
-            const payload = await validateJobPayload(
-              job,
-              queueNames.searchSync,
-              this.deadLetterQueue
-            );
-            if (payload === null) return; // Job was quarantined
-
-            await handleSearchSync(job as Job<SearchSyncJobData>, {
-              resolveSellerStatus: resolveSellerStatusFromDb,
-              // Drift detection emits idempotent repair jobs and its own
-              // cursor-based continuation jobs through the existing queues.
-              repairQueues: {
-                resourceIndexing: this.resourceIndexingQueue,
-                searchSync: this.searchSyncQueue
+          traceWorkerJob(
+            job,
+            queueNames.searchSync,
+            async () => {
+              const payload = await validateJobPayload(
+                job,
+                queueNames.searchSync,
+                this.deadLetterQueue
+              );
+              if (payload === null) return; // Job was quarantined
+              if (
+                !(await enforceWorkerRetryBudget({
+                  job,
+                  queueName: queueNames.searchSync,
+                  payload,
+                  budgetStore: this.retryBudgetStore,
+                  deadLetterQueue: this.deadLetterQueue,
+                  budgetLimit: this.lineageRetryBudget
+                }))
+              ) {
+                return;
               }
-            });
-            this.recordProcessedJob(job, queueNames.searchSync);
-          }, this.metricsService),
+
+              await handleSearchSync(job as Job<SearchSyncJobData>, {
+                resolveSellerStatus: resolveSellerStatusFromDb,
+                // Drift detection emits idempotent repair jobs and its own
+                // cursor-based continuation jobs through the existing queues.
+                repairQueues: {
+                  resourceIndexing: this.resourceIndexingQueue,
+                  searchSync: this.searchSyncQueue
+                }
+              });
+              this.recordProcessedJob(job, queueNames.searchSync);
+            },
+            this.metricsService
+          ),
         {
           connection: this.connection
         }
@@ -348,17 +429,22 @@ export class BullMqWorkerBackend implements WorkerBackend {
       new Worker(
         queueNames.networkHealth,
         async (job: Job<Record<string, unknown>>) =>
-          traceWorkerJob(job, queueNames.networkHealth, async () => {
-            const payload = await validateJobPayload(
-              job,
-              queueNames.networkHealth,
-              this.deadLetterQueue
-            );
-            if (payload === null) return; // Job was quarantined
+          traceWorkerJob(
+            job,
+            queueNames.networkHealth,
+            async () => {
+              const payload = await validateJobPayload(
+                job,
+                queueNames.networkHealth,
+                this.deadLetterQueue
+              );
+              if (payload === null) return; // Job was quarantined
 
-            await handleNetworkHealth(job as Job<NetworkHealthJobData>);
-            this.recordProcessedJob(job, queueNames.networkHealth);
-          }, this.metricsService),
+              await handleNetworkHealth(job as Job<NetworkHealthJobData>);
+              this.recordProcessedJob(job, queueNames.networkHealth);
+            },
+            this.metricsService
+          ),
         {
           connection: this.connection
         }
@@ -370,17 +456,22 @@ export class BullMqWorkerBackend implements WorkerBackend {
       new Worker(
         queueNames.outboxRelay,
         async (job: Job<Record<string, unknown>>) =>
-          traceWorkerJob(job, queueNames.outboxRelay, async () => {
-            const payload = await validateJobPayload(
-              job,
-              queueNames.outboxRelay,
-              this.deadLetterQueue
-            );
-            if (payload === null) return; // Job was quarantined
+          traceWorkerJob(
+            job,
+            queueNames.outboxRelay,
+            async () => {
+              const payload = await validateJobPayload(
+                job,
+                queueNames.outboxRelay,
+                this.deadLetterQueue
+              );
+              if (payload === null) return; // Job was quarantined
 
-            await handleOutboxRelay(job as Job<OutboxRelayJobData>, this.config);
-            this.recordProcessedJob(job, queueNames.outboxRelay);
-          }, this.metricsService),
+              await handleOutboxRelay(job as Job<OutboxRelayJobData>, this.config);
+              this.recordProcessedJob(job, queueNames.outboxRelay);
+            },
+            this.metricsService
+          ),
         {
           connection: this.connection
         }
@@ -392,17 +483,34 @@ export class BullMqWorkerBackend implements WorkerBackend {
       new Worker(
         queueNames.receiptFinalizer,
         async (job: Job<Record<string, unknown>>) =>
-          traceWorkerJob(job, queueNames.receiptFinalizer, async () => {
-            const payload = await validateJobPayload(
-              job,
-              queueNames.receiptFinalizer,
-              this.deadLetterQueue
-            );
-            if (payload === null) return; // Job was quarantined
+          traceWorkerJob(
+            job,
+            queueNames.receiptFinalizer,
+            async () => {
+              const payload = await validateJobPayload(
+                job,
+                queueNames.receiptFinalizer,
+                this.deadLetterQueue
+              );
+              if (payload === null) return; // Job was quarantined
+              if (
+                !(await enforceWorkerRetryBudget({
+                  job,
+                  queueName: queueNames.receiptFinalizer,
+                  payload,
+                  budgetStore: this.retryBudgetStore,
+                  deadLetterQueue: this.deadLetterQueue,
+                  budgetLimit: this.lineageRetryBudget
+                }))
+              ) {
+                return;
+              }
 
-            await handleReceiptFinalizer(job as Job<ReceiptFinalizerJobData>);
-            this.recordProcessedJob(job, queueNames.receiptFinalizer);
-          }, this.metricsService),
+              await handleReceiptFinalizer(job as Job<ReceiptFinalizerJobData>);
+              this.recordProcessedJob(job, queueNames.receiptFinalizer);
+            },
+            this.metricsService
+          ),
         {
           connection: this.connection
         }
@@ -414,17 +522,22 @@ export class BullMqWorkerBackend implements WorkerBackend {
       new Worker(
         queueNames.stalePaymentCleanup,
         async (job: Job<Record<string, unknown>>) =>
-          traceWorkerJob(job, queueNames.stalePaymentCleanup, async () => {
-            const payload = await validateJobPayload(
-              job,
-              queueNames.stalePaymentCleanup,
-              this.deadLetterQueue
-            );
-            if (payload === null) return; // Job was quarantined
+          traceWorkerJob(
+            job,
+            queueNames.stalePaymentCleanup,
+            async () => {
+              const payload = await validateJobPayload(
+                job,
+                queueNames.stalePaymentCleanup,
+                this.deadLetterQueue
+              );
+              if (payload === null) return; // Job was quarantined
 
-            await handleStalePaymentCleanup(job as Job<StalePaymentCleanupJobData>);
-            this.recordProcessedJob(job, queueNames.stalePaymentCleanup);
-          }, this.metricsService),
+              await handleStalePaymentCleanup(job as Job<StalePaymentCleanupJobData>);
+              this.recordProcessedJob(job, queueNames.stalePaymentCleanup);
+            },
+            this.metricsService
+          ),
         {
           connection: this.connection
         }
@@ -436,17 +549,22 @@ export class BullMqWorkerBackend implements WorkerBackend {
       new Worker(
         queueNames.outboxCleanup,
         async (job: Job<Record<string, unknown>>) =>
-          traceWorkerJob(job, queueNames.outboxCleanup, async () => {
-            const payload = await validateJobPayload(
-              job,
-              queueNames.outboxCleanup,
-              this.deadLetterQueue
-            );
-            if (payload === null) return; // Job was quarantined
+          traceWorkerJob(
+            job,
+            queueNames.outboxCleanup,
+            async () => {
+              const payload = await validateJobPayload(
+                job,
+                queueNames.outboxCleanup,
+                this.deadLetterQueue
+              );
+              if (payload === null) return; // Job was quarantined
 
-            await handleOutboxCleanup(job as Job<OutboxCleanupJobData>, this.config);
-            this.recordProcessedJob(job, queueNames.outboxCleanup);
-          }, this.metricsService),
+              await handleOutboxCleanup(job as Job<OutboxCleanupJobData>, this.config);
+              this.recordProcessedJob(job, queueNames.outboxCleanup);
+            },
+            this.metricsService
+          ),
         {
           connection: this.connection
         }
@@ -458,17 +576,22 @@ export class BullMqWorkerBackend implements WorkerBackend {
       new Worker(
         queueNames.resourcePurge,
         async (job: Job<Record<string, unknown>>) =>
-          traceWorkerJob(job, queueNames.resourcePurge, async () => {
-            const payload = await validateJobPayload(
-              job,
-              queueNames.resourcePurge,
-              this.deadLetterQueue
-            );
-            if (payload === null) return; // Job was quarantined
+          traceWorkerJob(
+            job,
+            queueNames.resourcePurge,
+            async () => {
+              const payload = await validateJobPayload(
+                job,
+                queueNames.resourcePurge,
+                this.deadLetterQueue
+              );
+              if (payload === null) return; // Job was quarantined
 
-            await handleResourcePurge(job as Job<ResourcePurgeJobData>, this.config);
-            this.recordProcessedJob(job, queueNames.resourcePurge);
-          }, this.metricsService),
+              await handleResourcePurge(job as Job<ResourcePurgeJobData>, this.config);
+              this.recordProcessedJob(job, queueNames.resourcePurge);
+            },
+            this.metricsService
+          ),
         {
           connection: this.connection
         }
@@ -480,19 +603,24 @@ export class BullMqWorkerBackend implements WorkerBackend {
       new Worker(
         queueNames.catalogReindex,
         async (job: Job<Record<string, unknown>>) =>
-          traceWorkerJob(job, queueNames.catalogReindex, async () => {
-            const payload = await validateJobPayload(
-              job,
-              queueNames.catalogReindex,
-              this.deadLetterQueue
-            );
-            if (payload === null) return; // Job was quarantined
+          traceWorkerJob(
+            job,
+            queueNames.catalogReindex,
+            async () => {
+              const payload = await validateJobPayload(
+                job,
+                queueNames.catalogReindex,
+                this.deadLetterQueue
+              );
+              if (payload === null) return; // Job was quarantined
 
-            await handleCatalogReindex(job as Job<CatalogReindexJobData>, {
-              resolveSellerStatus: resolveSellerStatusFromDb
-            });
-            this.recordProcessedJob(job, queueNames.catalogReindex);
-          }, this.metricsService),
+              await handleCatalogReindex(job as Job<CatalogReindexJobData>, {
+                resolveSellerStatus: resolveSellerStatusFromDb
+              });
+              this.recordProcessedJob(job, queueNames.catalogReindex);
+            },
+            this.metricsService
+          ),
         {
           connection: this.connection
         }
