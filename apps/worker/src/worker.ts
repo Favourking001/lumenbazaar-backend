@@ -11,7 +11,8 @@ import {
   safeIdentifierHash,
   startTraceSpan,
   type SellerStatusResolver,
-  validateJobEnvelope
+  validateJobEnvelope,
+  validateLineageIds
 } from "@lumenbazaar/shared";
 import { settlementReconciliationJobId } from "@lumenbazaar/stellar-payments";
 import { createBullMqConnection, createBullMqQueue, queueNames, type QueueName } from "./queues.js";
@@ -49,6 +50,8 @@ async function traceWorkerJob(
 ) {
   const startTimeMs = Date.now();
   const parent = typeof job.data.traceparent === "string" ? job.data.traceparent : undefined;
+  const lineageId = typeof job.data.lineageId === "string" ? job.data.lineageId : undefined;
+  const parentJobId = typeof job.data.parentJobId === "string" ? job.data.parentJobId : undefined;
   let succeeded = false;
 
   try {
@@ -62,7 +65,9 @@ async function traceWorkerJob(
           "messaging.operation": "process",
           "app.job.name": job.name,
           ...(settlementHash === undefined ? {} : { "app.settlement.id_hash": settlementHash }),
-          ...(receiptHash === undefined ? {} : { "app.receipt.id_hash": receiptHash })
+          ...(receiptHash === undefined ? {} : { "app.receipt.id_hash": receiptHash }),
+          ...(lineageId === undefined ? {} : { "app.lineage.id": lineageId }),
+          ...(parentJobId === undefined ? {} : { "app.parent_job.id": parentJobId })
         },
         4
       );
@@ -90,7 +95,8 @@ async function traceWorkerJob(
 
 /**
  * Extract and validate payload from job envelope.
- * Routes invalid payloads to quarantine queue.
+ * Routes invalid payloads to quarantine queue with lineage context preserved.
+ * Also validates lineage ID format and consistency.
  *
  * @param job - BullMQ job with envelope
  * @param queueName - Name of the queue for tracking
@@ -105,12 +111,29 @@ async function validateJobPayload(
   const result = validateJobEnvelope(job.data);
 
   if (result.success) {
-    // Validation passed - return the payload from inside the envelope
-    return result.payload.payload as Record<string, unknown>;
+    // Validation passed - extract payload and validate lineage IDs
+    const payload = result.payload.payload as Record<string, unknown>;
+    const lineageId = job.data.lineageId as string | undefined;
+    const parentJobId = job.data.parentJobId as string | undefined;
+
+    // Validate lineage ID format
+    const lineageErrors = validateLineageIds(lineageId, parentJobId);
+    if (lineageErrors.length > 0) {
+      await job.log(
+        `Warning: Lineage validation issues: ${lineageErrors.join("; ")}. ` +
+          `Job will continue processing but lineage tracking may be incomplete. ` +
+          `[lineageId: ${lineageId ?? "none"}]`
+      );
+    }
+
+    return payload;
   }
 
-  // Validation failed - send to quarantine
+  // Validation failed - send to quarantine with lineage context
   const traceparent = job.data.traceparent as string | undefined;
+  const lineageId = job.data.lineageId as string | undefined;
+  const parentJobId = job.data.parentJobId as string | undefined;
+
   await quarantineInvalidJob(
     deadLetterQueue,
     String(job.id),
@@ -118,7 +141,9 @@ async function validateJobPayload(
     job.name,
     job.data,
     result.error,
-    traceparent
+    traceparent,
+    lineageId,
+    parentJobId
   );
 
   await job.log(

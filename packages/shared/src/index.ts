@@ -28,6 +28,7 @@ export * from "./sellerDomainVerification.js";
 export * from "./webhooks.js";
 export * from "./schemas.js";
 export * from "./validation.js";
+export * from "./lineage.js";
 export * from "./ssrfProtection.js";
 
 export * from "./resourceUrl.js";

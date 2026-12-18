@@ -238,16 +238,21 @@ export function validateJobEnvelope(data: unknown): ValidationResult<Record<stri
 /**
  * Create a versioned envelope for a job payload.
  * Wraps the payload with version information for validation at dequeue time.
+ * Optionally includes lineage tracking for workflow correlation.
  *
  * @param schemaId - Unique identifier for job type
  * @param payload - Job payload to wrap
  * @param traceparent - Optional W3C trace context
+ * @param lineageId - Optional workflow lineage ID (UUID, same across all jobs in workflow)
+ * @param parentJobId - Optional BullMQ job ID of immediate parent (for child/retry jobs)
  * @returns Complete envelope ready for enqueue
  */
 export function createJobEnvelope<T extends SchemaId>(
   schemaId: T,
   payload: PayloadBySchemaId[T],
-  traceparent?: string
+  traceparent?: string,
+  lineageId?: string,
+  parentJobId?: string
 ): Record<string, unknown> {
   const envelope: Record<string, unknown> = {
     schemaVersion: JOB_SCHEMA_VERSION,
@@ -257,6 +262,14 @@ export function createJobEnvelope<T extends SchemaId>(
 
   if (traceparent) {
     envelope.traceparent = traceparent;
+  }
+
+  if (lineageId) {
+    envelope.lineageId = lineageId;
+  }
+
+  if (parentJobId) {
+    envelope.parentJobId = parentJobId;
   }
 
   return envelope;
@@ -269,6 +282,7 @@ export function createJobEnvelope<T extends SchemaId>(
 /**
  * Create a quarantine job record from a failed validation.
  * Used to record why a job couldn't be processed.
+ * Preserves lineage context for correlation during investigation.
  *
  * @param sourceJobId - ID of the job that failed validation
  * @param sourceQueue - Queue the job came from
@@ -276,6 +290,8 @@ export function createJobEnvelope<T extends SchemaId>(
  * @param rawPayload - Raw unvalidated payload
  * @param error - Validation error
  * @param traceparent - Optional W3C trace context
+ * @param lineageId - Optional workflow lineage ID for correlation
+ * @param parentJobId - Optional parent job ID for correlation
  * @returns Quarantine job data
  */
 export function createQuarantineJob(
@@ -284,7 +300,9 @@ export function createQuarantineJob(
   sourceJobName: string,
   rawPayload: Record<string, unknown>,
   error: PayloadValidationError,
-  traceparent?: string
+  traceparent?: string,
+  lineageId?: string,
+  parentJobId?: string
 ): QuarantineJobData {
   return {
     sourceJobId,
@@ -296,7 +314,9 @@ export function createQuarantineJob(
     reason: error.reason,
     validationErrors: error.validationErrors,
     timestamp: new Date().toISOString(),
-    traceparent
+    traceparent,
+    lineageId,
+    parentJobId
   };
 }
 

@@ -30,7 +30,7 @@ export async function createQuarantineQueue(config: AppConfig) {
 
 /**
  * Send a job to quarantine after validation failure.
- * Records the invalid payload, reason, and validation errors for investigation.
+ * Records the invalid payload, reason, validation errors, and lineage context for investigation.
  *
  * @param deadLetterQueue - BullMQ dead-letter queue
  * @param sourceJobId - ID of the job that failed validation
@@ -39,6 +39,8 @@ export async function createQuarantineQueue(config: AppConfig) {
  * @param rawPayload - Raw unvalidated payload
  * @param validationError - Validation error details
  * @param traceparent - Optional W3C trace context from job data
+ * @param lineageId - Optional workflow lineage ID for correlation
+ * @param parentJobId - Optional parent job ID for correlation
  */
 export async function quarantineInvalidJob(
   deadLetterQueue: Queue,
@@ -47,7 +49,9 @@ export async function quarantineInvalidJob(
   sourceJobName: string,
   rawPayload: Record<string, unknown>,
   validationError: PayloadValidationError,
-  traceparent?: string
+  traceparent?: string,
+  lineageId?: string,
+  parentJobId?: string
 ): Promise<void> {
   const quarantineData: QuarantineJobData = {
     sourceJobId,
@@ -59,7 +63,9 @@ export async function quarantineInvalidJob(
     reason: validationError.reason,
     validationErrors: validationError.validationErrors,
     timestamp: new Date().toISOString(),
-    traceparent
+    traceparent,
+    lineageId,
+    parentJobId
   };
 
   // Validate the quarantine data structure
