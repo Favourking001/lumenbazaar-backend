@@ -1,4 +1,8 @@
-export const networkIds = ["stellar:testnet", "stellar:pubnet"] as const;
+export const networkIds = [
+  "stellar:testnet",
+  "stellar:pubnet",
+  "eip155:8453" // Base (Ethereum L2 on Base)
+] as const;
 
 export type NetworkId = (typeof networkIds)[number];
 
@@ -37,15 +41,30 @@ export type NetworkConfig = {
   uptoSessionContractId?: string;
 };
 
-export const stellarPassphrases: Record<NetworkId, string> = {
+export const stellarPassphrases: Record<Extract<NetworkId, "stellar:testnet" | "stellar:pubnet">, string> = {
   "stellar:testnet": "Test SDF Network ; September 2015",
   "stellar:pubnet": "Public Global Stellar Network ; September 2015"
+};
+
+/**
+ * EVM chain identifiers: network ID per EIP-155
+ */
+export const evmChainIds: Record<Extract<NetworkId, "eip155:8453">, number> = {
+  "eip155:8453": 8453 // Base Sepolia/Mainnet
 };
 
 export const localIssuerPublicKey = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 
 export function isSupportedNetwork(network: string): network is NetworkId {
   return networkIds.includes(network as NetworkId);
+}
+
+export function isStellarNetwork(network: NetworkId): boolean {
+  return network === "stellar:testnet" || network === "stellar:pubnet";
+}
+
+export function isEvmNetwork(network: NetworkId): boolean {
+  return network === "eip155:8453";
 }
 
 export function normalizeAssetCode(code: string) {

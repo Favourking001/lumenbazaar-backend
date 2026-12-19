@@ -11,7 +11,8 @@ import {
 import {
   assertStellarPublicKey,
   normalizeExactAmount,
-  requireSupportedAsset
+  requireSupportedAsset,
+  assertAddressForNetwork
 } from "@lumenbazaar/stellar-payments";
 
 import { parseDiscoveryMetadata } from "./discoveryMetadata.js";
@@ -141,7 +142,7 @@ export class CatalogValidationService {
 
   private validatePayment(
     resource: {
-      network: "stellar:testnet" | "stellar:pubnet";
+      network: "stellar:testnet" | "stellar:pubnet" | "eip155:8453";
       payTo: string;
       assetCode: string;
       assetIssuer: string;
@@ -150,7 +151,7 @@ export class CatalogValidationService {
     errors: CatalogValidationIssue[]
   ) {
     try {
-      assertStellarPublicKey(resource.payTo, "payTo");
+      assertAddressForNetwork(resource.payTo, resource.network, "payTo");
       normalizeExactAmount(resource.amount);
       requireSupportedAsset(
         this.config,

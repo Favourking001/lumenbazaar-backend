@@ -10,7 +10,7 @@ const baseResourceMetadataSchema = z.object({
   description: z.string().trim().min(1).max(2000),
   url: z.string().url(),
   routeTemplate: z.string().min(1),
-  network: z.enum(["stellar:testnet", "stellar:pubnet"]),
+  network: z.enum(["stellar:testnet", "stellar:pubnet", "eip155:8453"]),
   payTo: z.string().min(1),
   assetCode: z.string().min(1).max(12),
   assetIssuer: z.string().min(1),

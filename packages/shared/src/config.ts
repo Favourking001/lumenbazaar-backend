@@ -116,6 +116,19 @@ export const envSchema = z.object({
   STELLAR_PUBNET_USDC_ISSUER: z.string().min(1).default(localIssuerPublicKey),
   STELLAR_PUBNET_USDC_CONTRACT_ID: optionalNonEmptyStringEnv,
   STELLAR_PUBNET_UPTO_SESSION_CONTRACT_ID: optionalNonEmptyStringEnv,
+  /**
+   * Base network (eip155:8453) USDC configuration.
+   * USDC on Base is the native USD Coin contract on Base Sepolia/Mainnet.
+   * Contract address: 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 (mainnet)
+   * For testnet/development, use a test deployment or mock address.
+   */
+  BASE_USDC_CONTRACT_ADDRESS: optionalNonEmptyStringEnv,
+  /**
+   * Base network RPC URL for transaction broadcasting and verification.
+   * Testnet: https://sepolia.base.org
+   * Mainnet: https://mainnet.base.org
+   */
+  BASE_RPC_URL: z.string().url().optional(),
   FACILITATOR_ACCOUNT: z.string().min(1).default(localIssuerPublicKey),
   FACILITATOR_SIGNER_PROVIDER: z.enum(["disabled", "environment", "kms"]).default("disabled"),
   FACILITATOR_SIGNER_NETWORK: z
@@ -620,6 +633,23 @@ export const configKeyMetadata: Record<keyof RawEnv, ConfigKeyMetadata> = {
     section: "api",
     description: "Lifetime in milliseconds of a compiled resource-schema cache entry.",
     notes: "Hits do not extend the lifetime; expired entries are recompiled on next use."
+  },
+  BASE_USDC_CONTRACT_ADDRESS: {
+    owner: "api, stellar-payments",
+    sensitivity: "non-secret",
+    section: "settlement",
+    description: "EVM contract address for USDC on Base (eip155:8453).",
+    defaultDisplay:
+      "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 (official Base mainnet USDC)",
+    notes: "Required for Base/USDC resource discovery and payment verification."
+  },
+  BASE_RPC_URL: {
+    owner: "api, stellar-payments",
+    sensitivity: "non-secret",
+    section: "settlement",
+    description: "JSON-RPC endpoint URL for Base (eip155:8453).",
+    defaultDisplay: "https://mainnet.base.org",
+    notes: "Used for transaction verification and settlement confirmation."
   }
 };
 
@@ -757,6 +787,23 @@ export function loadConfig(
       ...(env.STELLAR_PUBNET_UPTO_SESSION_CONTRACT_ID === undefined
         ? {}
         : { uptoSessionContractId: env.STELLAR_PUBNET_UPTO_SESSION_CONTRACT_ID })
+    },
+    "eip155:8453": {
+      id: "eip155:8453",
+      displayName: "Base (eip155:8453)",
+      passphrase: "", // EVM chains don't use Stellar passphrases
+      rpcUrl: env.BASE_RPC_URL ?? "https://mainnet.base.org",
+      rpcUrls: [env.BASE_RPC_URL ?? "https://mainnet.base.org"],
+      horizonUrl: "", // EVM chains don't use Horizon
+      assets: [
+        {
+          code: "USDC",
+          issuer: env.BASE_USDC_CONTRACT_ADDRESS || "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          decimals: 6,
+          kind: "usdc",
+          isTestOnly: false
+        }
+      ]
     }
   };
 
