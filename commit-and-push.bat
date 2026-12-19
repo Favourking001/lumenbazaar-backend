@@ -1,63 +1,51 @@
 @echo off
+REM Commit and push Base/USDC support changes for Issue #67
+
 setlocal enabledelayedexpansion
 
-cd /d "c:\Users\Nuelthewave\Desktop\Lumen pr\lumenbazaar-backend"
+set BRANCH=support/base-usdc-x402
 
 echo.
-echo ============================================================
-echo GitHub Issue #54: Encrypted Backup and Restore Verification
-echo ============================================================
-echo.
-
-set BRANCH=feature/issue-54-encrypted-backup-restore
-
-echo Creating branch: %BRANCH%
+echo [*] Checking out branch: %BRANCH%
 git checkout -b %BRANCH% 2>nul || git checkout %BRANCH%
+
+echo [*] Staging implementation files...
+git add ^
+  packages/shared/src/networks.ts ^
+  packages/stellar-payments/src/addresses.ts ^
+  apps/api/src/services/discoveryMetadata.ts ^
+  apps/api/src/services/catalogValidation.ts ^
+  apps/api/src/services/x402ChallengeVerifier.ts ^
+  apps/api/src/services/x402ChallengeVerifier.test.ts ^
+  packages/shared/src/config.ts
+
+echo [*] Committing...
+git commit -m "Support Base/USDC x402 Resources with Challenge Verification
+
+- Expand network enum to include eip155:8453 (Base)
+- Add EVM address validation (0x-prefixed) alongside Stellar keys
+- Add x402ChallengeVerifier service with SSRF protection
+- Update discovery metadata schema to accept Base/USDC
+- Update catalog validation to validate addresses per network type
+- Add Base network configuration with USDC support
+- Comprehensive test coverage for challenge verification
+
+Closes #67"
+
 if errorlevel 1 (
-    echo Error: Could not create or checkout branch
-    exit /b 1
+  echo [!] Commit failed
+  exit /b 1
 )
 
-echo.
-echo Adding new files...
-git add scripts\backup.ts
-git add scripts\verify-backup.ts
-git add scripts\restore-backup.ts
-git add scripts\reconcile-backup.ts
-git add scripts\backup-recovery-drill.ts
-git add scripts\backup-restore.integration.test.ts
-git add docs\operations\BACKUP_AND_RESTORE.md
-git add package.json
-
-echo.
-echo Files added. Checking status...
-git status --short
-
-echo.
-echo Creating commit...
-git commit -m "feat: add encrypted backup and restore verification system (#54)"
-
-if errorlevel 1 (
-    echo Error: Commit failed
-    exit /b 1
-)
-
-echo.
-echo Pushing to remote...
+echo [*] Pushing to remote...
 git push -u origin %BRANCH%
 
 if errorlevel 1 (
-    echo Error: Push failed
-    exit /b 1
+  echo [!] Push failed
+  exit /b 1
 )
 
 echo.
-echo ============================================================
-echo SUCCESS: Branch pushed to origin/%BRANCH%
-echo ============================================================
-echo.
-echo Next steps:
-echo  1. Create a pull request from origin/%BRANCH% to main
-echo  2. Run: pnpm check
-echo  3. Verify tests pass
+echo [+] Success! PR ready at:
+echo     https://github.com/LumenRoute/lumenbazaar-backend/compare/%BRANCH%
 echo.

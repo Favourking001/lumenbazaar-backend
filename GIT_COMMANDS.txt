@@ -1,0 +1,28 @@
+===== COPY & PASTE THESE COMMANDS =====
+
+cd c:\Users\Nuelthewave\Desktop\FLMN\lumenbazaar-backend
+
+git checkout -b support/base-usdc-x402
+
+git add packages/shared/src/networks.ts packages/stellar-payments/src/addresses.ts apps/api/src/services/discoveryMetadata.ts apps/api/src/services/catalogValidation.ts apps/api/src/services/x402ChallengeVerifier.ts apps/api/src/services/x402ChallengeVerifier.test.ts packages/shared/src/config.ts
+
+git commit -m "Support Base/USDC x402 Resources with Challenge Verification
+
+- Expand network enum to include eip155:8453 (Base)
+- Add EVM address validation (0x-prefixed) alongside Stellar keys
+- Add x402ChallengeVerifier service with SSRF protection
+- Update discovery metadata schema to accept Base/USDC
+- Update catalog validation to validate addresses per network type
+- Add Base network configuration with USDC support
+- Comprehensive test coverage for challenge verification
+
+Closes #67"
+
+git push -u origin support/base-usdc-x402
+
+===== END COPY & PASTE =====
+
+After running these commands, open:
+https://github.com/LumenRoute/lumenbazaar-backend/compare/support/base-usdc-x402
+
+Then create the PR with the description from PR_TEMPLATE.md

@@ -1,0 +1,127 @@
+STEP 1: Verify no secrets staged
+================================
+git diff --staged | findstr /E "(PRIVATE|SECRET|KEY|password|credential|token|BEGIN RSA|-----)"
+# Should return nothing
+
+
+STEP 2: Stage files
+===================
+git add apps/mcp-server/src/oauth.ts
+git add apps/mcp-server/src/oauth.test.ts
+git add apps/mcp-server/src/http.ts
+git add apps/mcp-server/src/server.ts
+git add packages/shared/src/config.ts
+git add docs/mcp-oauth.md
+git add .env.example
+git add package.json
+
+
+STEP 3: Create commit
+=====================
+git commit -m "feat(mcp-server): add OAuth audience and protected-resource validation
+
+- Publish RFC 9728 protected-resource metadata for one resource and one authorization server
+- Validate issuer, audience, scope, expiry, and signing key
+- Enforce per-tool scopes before execution
+- Reject authorization-server substitution and token passthrough
+- Add tests, config validation, and deployment docs
+- Integrate jose for JWT verification
+
+Closes #52"
+
+
+STEP 4: Push to remote
+======================
+git push -u origin backend/add-mcp-oauth-audience-and-protected-resource-valida
+
+
+STEP 5: Create PR (using GitHub CLI)
+=====================================
+gh pr create \
+  --title "feat(mcp-server): add OAuth audience and protected-resource validation" \
+  --body "Closes #52
+
+## Summary of Changes
+
+This PR adds OAuth 2.0 authorization with strict audience and scope validation to prevent:
+- Confused deputy attacks (tokens for backend API or other services)
+- Token passthrough to downstream services
+- Authorization-server substitution
+
+## Implementation
+
+- **OAuth Config**: Added 6 new env vars for resource URL, issuer, JWKS URI, scopes, clock skew, and tool scopes
+- **Token Validation**: Exact issuer/audience matching, algorithm allowlist (ES256/RS256/PS256), expiry checking
+- **Metadata Endpoint**: RFC 9728 protected-resource metadata at /.well-known/oauth-protected-resource
+- **Per-Tool Scopes**: Optional fine-grained authorization per tool
+- **JWKS Caching**: Cached for 1 hour with rate-limited refresh
+- **Tests**: Comprehensive coverage including confused deputy, redirects, stale keys, wrong audience/issuer
+- **Docs**: Deployment guide with configuration examples and security guarantees
+
+## Files Changed
+
+- apps/mcp-server/src/oauth.ts (NEW): OAuth validation logic
+- apps/mcp-server/src/oauth.test.ts (NEW): Tests (confused deputy, redirect, stale key, etc.)
+- apps/mcp-server/src/http.ts: OAuth middleware and metadata endpoint
+- apps/mcp-server/src/server.ts: Per-tool scope enforcement
+- packages/shared/src/config.ts: OAuth config schema and types
+- docs/mcp-oauth.md (NEW): Deployment guide
+- .env.example: OAuth env var placeholders
+- package.json: jose@5.9.6 dependency
+
+## Validation
+
+- ✅ Exact issuer and audience validation
+- ✅ Algorithm allowlist (no HS* or none)
+- ✅ No token passthrough (separate downstream credentials)
+- ✅ No redirect following (JWKS/metadata)
+- ✅ Comprehensive tests (confused deputy, stale key, wrong audience, missing scope)
+- ✅ No secrets in code or .env.example
+- ✅ All synthetic test data
+
+## Security Guarantees
+
+This implementation prevents:
+1. **Confused Deputy**: Tokens for backend API are rejected
+2. **Token Passthrough**: MCP server never forwards tokens downstream
+3. **Auth-Server Substitution**: JWKS and metadata fetches reject redirects
+
+## Deployment Checklist
+
+- [ ] Configure MCP_OAUTH_RESOURCE_URL to your HTTPS MCP server URL
+- [ ] Configure MCP_OAUTH_ISSUER_URL to your auth server
+- [ ] Configure MCP_OAUTH_SCOPES with required scopes
+- [ ] (Optional) Configure MCP_OAUTH_TOOL_SCOPES for fine-grained access
+- [ ] Test metadata endpoint: GET /.well-known/oauth-protected-resource
+- [ ] Run pnpm check to verify no errors
+- [ ] Test with sample OAuth token from your issuer
+
+## References
+
+- RFC 9728: OAuth 2.0 protected-resource metadata
+- RFC 8707: OAuth 2.0 Resource Indicators
+- RFC 6750: OAuth 2.0 Bearer Token Usage
+- RFC 7519: JSON Web Token (JWT)
+"
+
+
+MANUAL PR CREATION (if gh is unavailable):
+===========================================
+1. Go to: https://github.com/LumenRoute/lumenbazaar-backend/pull/new/backend/add-mcp-oauth-audience-and-protected-resource-valida
+
+2. Use the body text from STEP 5 above
+
+
+VERIFY & TEST:
+==============
+1. Run: pnpm check
+2. Test metadata endpoint:
+   curl https://your-mcp-server.com/.well-known/oauth-protected-resource
+
+3. Test with valid token:
+   curl -H "Authorization: Bearer <your-test-jwt>" https://your-mcp-server.com/mcp
+
+4. Test with wrong audience (should fail):
+   # Create token with aud="https://api.example.com"
+   curl -H "Authorization: Bearer <wrong-aud-token>" https://your-mcp-server.com/mcp
+   # Expect: 401 Unauthorized with error=invalid_audience

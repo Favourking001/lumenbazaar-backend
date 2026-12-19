@@ -29,6 +29,7 @@ import {
 import { McpPaymentToolService } from "./paymentTools.js";
 import { classifyToolError, type McpMetricsService } from "./metrics.js";
 import { getToolDefinition, listToolDefinitions, type McpToolCapabilities } from "./tools.js";
+import { McpOAuthValidator } from "./oauth.js";
 
 export type McpRequestExtra = {
   signal?: AbortSignal;
@@ -65,6 +66,8 @@ export type CreateMcpServerOptions = {
   responsePolicy?: McpResponsePolicy;
   /** Artifact store for truncated remainders. A fresh store is created when omitted. */
   artifactStore?: McpResponseArtifactStore;
+  /** OAuth validator for token and scope enforcement. When provided, tools are scope-gated. */
+  oauthValidator?: McpOAuthValidator;
 };
 
 export function createMcpServer(options: CreateMcpServerOptions = {}) {
@@ -128,6 +131,18 @@ export function createMcpServer(options: CreateMcpServerOptions = {}) {
       }
       if (toolDefinition === undefined) {
         throw new ValidationError("Unknown tool name.");
+      }
+
+      // OAuth scope validation per tool (before parsing input)
+      if (options.oauthValidator !== undefined && requestExtra?.authInfo?.token) {
+        const requiredScopes = options.oauthValidator.getToolScopes(toolName);
+        const validation = await options.oauthValidator.validateToken(
+          requestExtra.authInfo.token,
+          requiredScopes
+        );
+        if (!validation.valid) {
+          throw new ValidationError(`Insufficient scope for tool ${toolName}: ${validation.error.message}`);
+        }
       }
 
       const toolInput = toolDefinition.inputSchema.parse(req.params.arguments ?? {}) as Record<

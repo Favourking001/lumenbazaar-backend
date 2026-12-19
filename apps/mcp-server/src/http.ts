@@ -30,6 +30,7 @@ import {
   resolveMcpToolConcurrencyLimits,
   type McpToolConcurrencyLimits
 } from "./concurrency.js";
+import { McpOAuthValidator, buildProtectedResourceMetadata } from "./oauth.js";
 
 // ---------------------------------------------------------------------------
 // CORS configuration
@@ -163,6 +164,7 @@ type McpHttpRouteOptions = {
   metrics?: McpMetricsService;
   allowedOrigins?: ReadonlySet<string>;
   concurrencyLimits?: Partial<McpToolConcurrencyLimits>;
+  oauthValidator?: McpOAuthValidator;
 };
 
 export class McpHttpRequestGuard {
@@ -236,6 +238,13 @@ export async function startMcpHttpServer(
   const metrics = options.metrics ?? createMcpMetricsService();
   const allowedOrigins =
     options.allowedOrigins ?? parseCorsAllowedOrigins(process.env.MCP_ALLOWED_ORIGINS);
+
+  // Initialize OAuth validator if configured
+  const oauthValidator =
+    config.mcp.oauth !== undefined
+      ? new McpOAuthValidator(config.mcp.oauth)
+      : undefined;
+
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: () => randomUUID()
   });
@@ -245,7 +254,8 @@ export async function startMcpHttpServer(
     metrics,
     concurrencyLimits: config.mcp.toolConcurrency,
     ...(options.responsePolicy === undefined ? {} : { responsePolicy: options.responsePolicy }),
-    ...(options.artifactStore === undefined ? {} : { artifactStore: options.artifactStore })
+    ...(options.artifactStore === undefined ? {} : { artifactStore: options.artifactStore }),
+    ...(oauthValidator === undefined ? {} : { oauthValidator })
   });
 
   await mcpServer.connect(transport as unknown as Transport);
@@ -257,7 +267,8 @@ export async function startMcpHttpServer(
       metrics,
       allowedOrigins,
       environment: config.lumenEnv,
-      concurrencyLimits: options.concurrencyLimits ?? config.mcp.toolConcurrency
+      concurrencyLimits: options.concurrencyLimits ?? config.mcp.toolConcurrency,
+      oauthValidator
     }).catch(() => {
       sendJson(response, 500, {
         ok: false,
@@ -383,6 +394,17 @@ async function handleMcpHttpRequestInner(
     return;
   }
 
+  if (requestPath === "/.well-known/oauth-protected-resource") {
+    if (request.method !== "GET") return methodNotAllowed(response);
+    if (options.oauthValidator === undefined) {
+      sendJson(response, 404, { ok: false, error: "not_found" });
+      return;
+    }
+    const metadata = buildProtectedResourceMetadata(options.oauthValidator["config"]);
+    sendJson(response, 200, metadata);
+    return;
+  }
+
   if (requestPath === "/ready") {
     if (request.method !== "GET") return methodNotAllowed(response);
     const capabilities = await probeCapabilities(options.capabilityProvider);
@@ -499,6 +521,38 @@ async function handleMcpHttpRequestInner(
       error: "not_found"
     });
     return;
+  }
+
+  // OAuth token validation for MCP endpoints
+  if (options.oauthValidator !== undefined) {
+    const token = options.oauthValidator.extractToken(request);
+    if (token === null) {
+      response.setHeader(
+        "www-authenticate",
+        `Bearer resource_metadata="/.well-known/oauth-protected-resource"`
+      );
+      sendJson(response, 401, {
+        ok: false,
+        error: "unauthorized",
+        message: "Authorization required"
+      });
+      return;
+    }
+
+    const validation = await options.oauthValidator.validateToken(token);
+    if (!validation.valid) {
+      response.setHeader(
+        "www-authenticate",
+        `Bearer resource_metadata="/.well-known/oauth-protected-resource"`
+      );
+      const statusCode = validation.error.code === "invalid_scope" ? 403 : 401;
+      sendJson(response, statusCode, {
+        ok: false,
+        error: validation.error.code,
+        message: validation.error.message
+      });
+      return;
+    }
   }
 
   await transport.handleRequest(request, response);
