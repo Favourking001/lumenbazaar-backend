@@ -1,51 +1,42 @@
 @echo off
-REM Commit and push Base/USDC support changes for Issue #67
-
 setlocal enabledelayedexpansion
 
-set BRANCH=support/base-usdc-x402
+cd /d c:\Users\Nuelthewave\Desktop\FLMN\lumenbazaar-backend
 
-echo.
-echo [*] Checking out branch: %BRANCH%
-git checkout -b %BRANCH% 2>nul || git checkout %BRANCH%
+echo [*] Staging files...
+git add apps/mcp-server/src/oauth.ts
+git add apps/mcp-server/src/oauth.test.ts
+git add apps/mcp-server/src/http.ts
+git add apps/mcp-server/src/server.ts
+git add packages/shared/src/config.ts
+git add docs/mcp-oauth.md
+git add .env.example
+git add package.json
 
-echo [*] Staging implementation files...
-git add ^
-  packages/shared/src/networks.ts ^
-  packages/stellar-payments/src/addresses.ts ^
-  apps/api/src/services/discoveryMetadata.ts ^
-  apps/api/src/services/catalogValidation.ts ^
-  apps/api/src/services/x402ChallengeVerifier.ts ^
-  apps/api/src/services/x402ChallengeVerifier.test.ts ^
-  packages/shared/src/config.ts
+echo [*] Verifying no secrets...
+git diff --staged | findstr /E "(PRIVATE|SECRET|KEY|password|credential)" >nul
+if !errorlevel! equ 0 (
+    echo [!] ERROR: Potential secrets detected
+    exit /b 1
+)
 
 echo [*] Committing...
-git commit -m "Support Base/USDC x402 Resources with Challenge Verification
+git commit -m "feat(mcp-server): add OAuth audience and protected-resource validation
 
-- Expand network enum to include eip155:8453 (Base)
-- Add EVM address validation (0x-prefixed) alongside Stellar keys
-- Add x402ChallengeVerifier service with SSRF protection
-- Update discovery metadata schema to accept Base/USDC
-- Update catalog validation to validate addresses per network type
-- Add Base network configuration with USDC support
-- Comprehensive test coverage for challenge verification
+- Publish RFC 9728 protected-resource metadata for one resource and one authorization server
+- Validate issuer, audience, scope, expiry, and signing key
+- Enforce per-tool scopes before execution
+- Reject authorization-server substitution and token passthrough
+- Add tests, config validation, and deployment docs
+- Integrate jose for JWT verification
 
-Closes #67"
-
-if errorlevel 1 (
-  echo [!] Commit failed
-  exit /b 1
-)
+Closes #52"
 
 echo [*] Pushing to remote...
-git push -u origin %BRANCH%
-
-if errorlevel 1 (
-  echo [!] Push failed
-  exit /b 1
-)
+git push -u origin backend/add-mcp-oauth-audience-and-protected-resource-valida
 
 echo.
-echo [+] Success! PR ready at:
-echo     https://github.com/LumenRoute/lumenbazaar-backend/compare/%BRANCH%
+echo [+] SUCCESS! Commit and push complete.
+echo [*] Branch: backend/add-mcp-oauth-audience-and-protected-resource-valida
+echo [*] Create PR at: https://github.com/LumenRoute/lumenbazaar-backend/pull/new/backend/add-mcp-oauth-audience-and-protected-resource-valida
 echo.
